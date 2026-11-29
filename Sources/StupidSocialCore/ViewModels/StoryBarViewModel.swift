@@ -208,6 +208,12 @@ public final class StoryBarViewModel: ObservableObject {
         await fetchStoryBarContent(reason: .manual)
     }
 
+    /// Who viewed one of the user's own Instagram stories, a page at a time (`maxID` from the last page).
+    public func loadInstagramStoryViewers(mediaId: String, maxID: String?) async throws -> InstagramStoryViewersPage {
+        guard let instagramSource else { throw SourceError.notConfigured }
+        return try await instagramSource.storyViewers(mediaId: mediaId, maxID: maxID)
+    }
+
     public func setInstagramStoryLiked(mediaId: String, liked: Bool) async throws {
         let ownerId = (orderedInstagramStoryReels + [ownInstagramStoryReel].compactMap(\.self))
             .first { $0.slides.contains { $0.id == mediaId } }?.user.id
@@ -230,6 +236,8 @@ public final class StoryBarViewModel: ObservableObject {
                 ownerId: slide.ownerId,
                 takenAt: slide.takenAt,
                 isLiked: liked,
+                viewerCount: slide.viewerCount,
+                viewerAvatarURLs: slide.viewerAvatarURLs,
             )
         }
     }

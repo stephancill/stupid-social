@@ -176,6 +176,9 @@ struct InstagramStoryMedia: Decodable {
     let storyBloksStickers: [InstagramStoryBloksSticker]?
     let storyLinkStickers: [InstagramStoryLinkSticker]?
     let hasLiked: Bool?
+    /// Only on the viewer's own stories: how many have seen it, and a few of them (id and avatar).
+    let viewerCount: Int?
+    let viewers: [InstagramStoryViewerPreview]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -191,6 +194,8 @@ struct InstagramStoryMedia: Decodable {
         case storyBloksStickers = "story_bloks_stickers"
         case storyLinkStickers = "story_link_stickers"
         case hasLiked = "has_liked"
+        case viewerCount = "viewer_count"
+        case viewers
     }
 
     var bestImageURL: URL? {
@@ -199,6 +204,69 @@ struct InstagramStoryMedia: Decodable {
             .first?
             .url
         return urlString.flatMap(URL.init)
+    }
+}
+
+struct InstagramStoryViewerPreview: Decodable {
+    let profilePicURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case profilePicURL = "profile_pic_url"
+    }
+}
+
+/// `POST /api/v1/media/<pk>/list_reel_media_viewer/`, as the web client lists a story's viewers.
+struct InstagramStoryViewersResponse: Decodable {
+    let viewers: [Viewer]?
+    let nextMaxID: String?
+    let totalViewerCount: Int?
+
+    struct Viewer: Decodable {
+        let user: User
+        let hasLiked: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case user
+            case hasLiked = "has_liked"
+        }
+    }
+
+    struct User: Decodable {
+        let pk: String
+        let username: String
+        let fullName: String?
+        let profilePicURL: String?
+
+        enum CodingKeys: String, CodingKey {
+            case pk
+            case username
+            case fullName = "full_name"
+            case profilePicURL = "profile_pic_url"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            pk = try container.decodeIfPresent(String.self, forKey: .pk)
+                ?? String(container.decode(UInt64.self, forKey: .pk))
+            username = try container.decode(String.self, forKey: .username)
+            fullName = try container.decodeIfPresent(String.self, forKey: .fullName)
+            profilePicURL = try container.decodeIfPresent(String.self, forKey: .profilePicURL)
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case viewers
+        case nextMaxID = "next_max_id"
+        case totalViewerCount = "total_viewer_count"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        viewers = try container.decodeIfPresent([Viewer].self, forKey: .viewers)
+        // A string cursor or a number, depending on the list.
+        nextMaxID = (try? container.decodeIfPresent(String.self, forKey: .nextMaxID))
+            ?? (try? container.decodeIfPresent(Int.self, forKey: .nextMaxID)).map { $0.map(String.init) } ?? nil
+        totalViewerCount = try container.decodeIfPresent(Int.self, forKey: .totalViewerCount)
     }
 }
 

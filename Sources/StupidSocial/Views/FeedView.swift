@@ -11,10 +11,10 @@ struct FeedView: View {
     let onRefresh: () async -> Void
     /// Whether a notification's detail is pushed, so the home pager can stop paging.
     @Binding var isShowingDetail: Bool
-    /// The story composer, which `ContentView` presents outside the home pager.
+    /// The story composer and story viewer, which `ContentView` presents outside the home pager.
     @Binding var showingStoryComposer: Bool
+    @Binding var storyViewerSelection: StoryViewerSelection?
     @State private var notificationDetailSelection: DisplayNotificationItem?
-    @State private var storyViewerSelection: StoryViewerSelection?
     @State private var isPullRefreshing = false
     @State private var filterSelection: Set<AccountFilter> = []
     @Environment(\.openURL) private var openURL
@@ -186,34 +186,6 @@ struct FeedView: View {
         } message: {
             Text(alertMessage)
         }
-        .fullScreenCover(item: $storyViewerSelection) { selection in
-            UnifiedStoryViewer(
-                items: selection.items,
-                startIndex: selection.startIndex,
-                startSlideIndex: selection.startSlideIndex,
-                spotifyClient: spotifyClient,
-                feedService: viewModel.service,
-                ownInstagramAccountId: storyViewModel.ownInstagramStoryActor?.id,
-                onInstagramReelSeen: { reelId in
-                    storyViewModel.markInstagramReelAsSeen(reelId: reelId)
-                },
-                onSpotifyItemSeen: { userURI in
-                    storyViewModel.markSpotifyActivityAsSeen(userURI: userURI)
-                },
-                onGitHubItemSeen: { actorId in
-                    storyViewModel.markGitHubActivityAsSeen(actorId: actorId)
-                },
-                onInstagramStoryDelete: { mediaId, isVideo in
-                    try await storyViewModel.deleteInstagramStory(mediaId: mediaId, isVideo: isVideo)
-                },
-                onInstagramStoryLike: { mediaId, liked in
-                    try await storyViewModel.setInstagramStoryLiked(mediaId: mediaId, liked: liked)
-                },
-                loadInstagramReel: { reelId in
-                    await storyViewModel.loadInstagramReel(id: reelId)
-                },
-            )
-        }
     }
 
     private var notificationItems: [DisplayNotificationItem] {
@@ -308,7 +280,7 @@ struct FeedView: View {
     }
 }
 
-private struct StoryViewerSelection: Identifiable {
+struct StoryViewerSelection: Identifiable {
     let id = UUID()
     let items: [StoryBarItem]
     let startIndex: Int

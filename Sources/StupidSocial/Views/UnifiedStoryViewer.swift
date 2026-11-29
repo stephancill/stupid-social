@@ -18,6 +18,8 @@ struct UnifiedStoryViewer: View {
     let onGitHubItemSeen: (String) -> Void
     let onInstagramStoryDelete: (String, Bool) async throws -> Void
     let onInstagramStoryLike: (String, Bool) async throws -> Void
+    /// A page of who viewed one of the user's own stories: its media id and the last page's cursor.
+    let loadInstagramStoryViewers: (String, String?) async throws -> InstagramStoryViewersPage
     /// A reel with its slides, oldest first; `nil` when they couldn't load.
     let loadInstagramReel: (String) async -> InstagramStoryReel?
 
@@ -50,6 +52,8 @@ struct UnifiedStoryViewer: View {
     @State private var spotifySavedStatus: [String: Bool] = [:]
     @State private var spotifySavingTrackIds: Set<String> = []
     @State private var showingStoryActions = false
+    /// The own story whose viewers are listed, paused meanwhile.
+    @State private var viewersSlide: InstagramStorySlide?
     @State private var pendingDeleteSlide: InstagramStorySlide?
     @State private var isDeletingStory = false
     @State private var deleteErrorMessage: String?
@@ -85,6 +89,7 @@ struct UnifiedStoryViewer: View {
         onGitHubItemSeen: @escaping (String) -> Void,
         onInstagramStoryDelete: @escaping (String, Bool) async throws -> Void,
         onInstagramStoryLike: @escaping (String, Bool) async throws -> Void,
+        loadInstagramStoryViewers: @escaping (String, String?) async throws -> InstagramStoryViewersPage,
         loadInstagramReel: @escaping (String) async -> InstagramStoryReel?,
     ) {
         self.items = items
@@ -98,6 +103,7 @@ struct UnifiedStoryViewer: View {
         self.onGitHubItemSeen = onGitHubItemSeen
         self.onInstagramStoryDelete = onInstagramStoryDelete
         self.onInstagramStoryLike = onInstagramStoryLike
+        self.loadInstagramStoryViewers = loadInstagramStoryViewers
         self.loadInstagramReel = loadInstagramReel
         _viewerItems = State(initialValue: items)
         _currentItemIndex = State(initialValue: startIndex)
@@ -153,6 +159,13 @@ struct UnifiedStoryViewer: View {
                 }
                 .contentShape(Rectangle())
                 .gesture(storyGesture(width: geo.size.width))
+                // Over the gesture rather than inside it: the story's drag gesture (minimum distance 0) took the
+                // button's touches, so it never fired.
+                .overlay(alignment: .bottomLeading) {
+                    if canDeleteCurrentInstagramStory, let slide = currentInstagramSlide {
+                        ownStoryActivityButton(slide: slide)
+                    }
+                }
             }
             .background(keyboardShortcutButtons)
             #if os(iOS)
@@ -231,6 +244,10 @@ struct UnifiedStoryViewer: View {
             #if os(iOS)
                 deactivateStoryAudioSession()
             #endif
+        }
+        .sheet(item: $viewersSlide, onDismiss: resumeCurrentStoryIfNeeded) { slide in
+            StoryViewersSheet(slide: slide, load: loadInstagramStoryViewers)
+                .presentationDetents([.medium, .large])
         }
         .confirmationDialog("Delete Story?", isPresented: deleteConfirmationBinding, titleVisibility: .visible) {
             Button("Delete Story", role: .destructive) {
@@ -506,6 +523,42 @@ struct UnifiedStoryViewer: View {
             }
         }
         .padding(.horizontal, 16)
+    }
+
+    /// Bottom left on the user's own story, as in Instagram: a few viewers' pictures over "Activity", opening the
+    /// list of who viewed it.
+    private func ownStoryActivityButton(slide: InstagramStorySlide) -> some View {
+        Button {
+            pauseCurrentStory()
+            viewersSlide = slide
+        } label: {
+            VStack(spacing: 6) {
+                if !slide.viewerAvatarURLs.isEmpty {
+                    HStack(spacing: -10) {
+                        ForEach(Array(slide.viewerAvatarURLs.prefix(3).enumerated()), id: \.offset) { _, url in
+                            CachedAsyncImage(url: url) {
+                                Circle().fill(Color.white.opacity(0.2))
+                            } failure: {
+                                Circle().fill(Color.white.opacity(0.2))
+                            }
+                            .frame(width: 30, height: 30)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(.black, lineWidth: 1.5))
+                        }
+                    }
+                }
+                Text("Activity")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Viewers")
+        .accessibilityValue(slide.viewerCount.map { "\($0)" } ?? "")
+        .padding(.leading, 12)
+        .padding(.bottom, 8)
     }
 
     private var storyActionsOverlay: some View {
@@ -839,7 +892,7 @@ struct UnifiedStoryViewer: View {
     }
 
     private func resumeCurrentStoryIfNeeded() {
-        guard currentItem?.isInstagram == true, pendingDeleteSlide == nil, !isDeletingStory else { return }
+        guard currentItem?.isInstagram == true, pendingDeleteSlide == nil, !isDeletingStory, viewersSlide == nil else { return }
         isPaused = false
         player?.play()
     }

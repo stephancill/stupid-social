@@ -807,6 +807,21 @@ class InstagramWebClient:
             raise SystemExit(f"unsend failed: {json.dumps(result['errors'])[:500]}")
         return result
 
+    def story_viewers(self, media_id: str, max_id: str | None = None) -> dict[str, Any]:
+        """Who viewed one of the viewer's own stories, as the web client lists them (PolarisInstapi.apiPost in the
+        bundle that defines fetchReelsViewers): POST /api/v1/media/<pk>/list_reel_media_viewer/ with
+        include_blacklist_sample, and max_id = the last page's next_max_id. Each viewer is {user, has_liked}."""
+        self._ensure_bootstrapped()
+        fields = {"include_blacklist_sample": "true"}
+        if max_id:
+            fields["max_id"] = max_id
+        return self.request_json_with_refresh(
+            "POST",
+            BASE_URL + f"/api/v1/media/{media_id}/list_reel_media_viewer/",
+            headers={**self.web_headers(), "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(fields).encode(),
+        )
+
     def rest_stories_tray(self) -> dict[str, Any]:
         self._ensure_bootstrapped()
         state = self._state()
@@ -1951,6 +1966,9 @@ def build_parser() -> argparse.ArgumentParser:
     direct_live = subparsers.add_parser("direct-live", help="Listen for Direct changes on the web client's realtime socket (prints types and ids only).")
     direct_live.add_argument("--seconds", type=float, default=60)
     direct_live.add_argument("--doc-id", help="IGDSlideDeltaProcessorQuery's doc id; by default from the bootloader, as the iPhone web client gets it.")
+    story_viewers = subparsers.add_parser("story-viewers", help="Who viewed one of your stories (list_reel_media_viewer), by the story's numeric media pk. Prints counts and fields, not names.")
+    story_viewers.add_argument("media_id", help="The story's numeric media pk (the part before '_').")
+    story_viewers.add_argument("--max-id", help="next_max_id from the previous page.")
     direct_unsend = subparsers.add_parser("direct-unsend", help="Unsend one of your messages (IGDMessageUnsendDialogOffMsysMutation).")
     direct_unsend.add_argument("thread_fbid")
     direct_unsend.add_argument("message_id", help="mid.$...")
@@ -2108,6 +2126,26 @@ def main() -> None:
         return
     elif args.command == "story-page":
         result = client.story_page(args.username)
+    elif args.command == "story-viewers":
+        result = client.story_viewers(args.media_id.split("_")[0], args.max_id)
+        if not args.raw_output:
+            viewers = result.get("viewers") or []
+            media = result.get("updated_media") or {}
+            result = (
+                {
+                    "status": result.get("status"),
+                    "viewers": len(viewers),
+                    "liked": sum(1 for viewer in viewers if viewer.get("has_liked")),
+                    "viewer_keys": sorted({key for viewer in viewers for key in viewer}),
+                    "user_keys": sorted({key for viewer in viewers for key in (viewer.get("user") or {})})[:60],
+                    "next_max_id": result.get("next_max_id") is not None,
+                    "user_count": result.get("user_count"),
+                    "total_viewer_count": result.get("total_viewer_count"),
+                    "top_level_keys": sorted(result.keys()),
+                    "updated_media_viewer_count": media.get("viewer_count"),
+                    "updated_media_total_viewer_count": media.get("total_viewer_count"),
+                }
+            )
     elif args.command == "current-user":
         result = client.current_user()
     elif args.command == "news-inbox":

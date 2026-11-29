@@ -433,6 +433,39 @@ public final class InstagramClient {
         }
     }
 
+    /// Who viewed one of the viewer's own stories, as the web client lists them (`fetchReelsViewers`, through
+    /// `PolarisInstapi.apiPost`): `include_blacklist_sample`, and `max_id` from the last page for the next.
+    /// Validated with `scripts/instagram-web-client.py story-viewers`.
+    public func storyViewers(mediaId: String, maxID: String?) async throws -> InstagramStoryViewersPage {
+        guard let credentials = try credentialStore.loadInstagramCredentials() else {
+            throw SourceError.notConfigured
+        }
+        let pk = mediaId.split(separator: "_").first.map(String.init) ?? mediaId
+        var fields = ["include_blacklist_sample": "true"]
+        if let maxID { fields["max_id"] = maxID }
+        let data = try await webJSONRequest(
+            credentials: credentials,
+            method: "POST",
+            path: "/api/v1/media/\(pk)/list_reel_media_viewer/",
+            headers: ["Content-Type": "application/x-www-form-urlencoded"],
+            body: formURLEncoded(fields).data(using: .utf8),
+        )
+        let decoded = try JSONDecoder().decode(InstagramStoryViewersResponse.self, from: data)
+        return InstagramStoryViewersPage(
+            viewers: (decoded.viewers ?? []).map {
+                InstagramStoryViewer(
+                    id: $0.user.pk,
+                    username: $0.user.username,
+                    fullName: $0.user.fullName.flatMap { $0.isEmpty ? nil : $0 },
+                    avatarURL: $0.user.profilePicURL.flatMap(URL.init),
+                    hasLiked: $0.hasLiked ?? false,
+                )
+            },
+            nextMaxID: decoded.nextMaxID,
+            totalCount: decoded.totalViewerCount,
+        )
+    }
+
     public func deleteStory(mediaId: String, isVideo: Bool) async throws {
         guard let credentials = try credentialStore.loadInstagramCredentials() else {
             throw SourceError.notConfigured

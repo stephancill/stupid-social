@@ -12,6 +12,7 @@ public struct ContentView: View {
     @State private var isShowingChat = false
     @State private var isShowingFeedDetail = false
     @State private var showingStoryComposer = false
+    @State private var storyViewerSelection: StoryViewerSelection?
     @State private var homeTitles = HomeTitleStripModel()
     @ObservedObject private var notificationRouter = NotificationRouter.shared
 
@@ -105,8 +106,40 @@ public struct ContentView: View {
                 .presentationDetents([.medium])
             }
         }
-        // Presented from here and not from the feed, a page in the pager: there, presenting the composer's photo
-        // picker tore down the cover, so the picker closed as soon as it opened and the composer lost its state.
+        // The composer and the story viewer are presented from here and not from the feed, a page in the pager:
+        // there, a modal presented from inside the cover didn't survive. The composer's photo picker closed as soon
+        // as it opened, and the story viewer's viewer list never appeared.
+        .fullScreenCover(item: $storyViewerSelection) { selection in
+            UnifiedStoryViewer(
+                items: selection.items,
+                startIndex: selection.startIndex,
+                startSlideIndex: selection.startSlideIndex,
+                spotifyClient: container.spotifyClient,
+                feedService: container.feedViewModel.service,
+                ownInstagramAccountId: container.storyBarViewModel.ownInstagramStoryActor?.id,
+                onInstagramReelSeen: { reelId in
+                    container.storyBarViewModel.markInstagramReelAsSeen(reelId: reelId)
+                },
+                onSpotifyItemSeen: { userURI in
+                    container.storyBarViewModel.markSpotifyActivityAsSeen(userURI: userURI)
+                },
+                onGitHubItemSeen: { actorId in
+                    container.storyBarViewModel.markGitHubActivityAsSeen(actorId: actorId)
+                },
+                onInstagramStoryDelete: { mediaId, isVideo in
+                    try await container.storyBarViewModel.deleteInstagramStory(mediaId: mediaId, isVideo: isVideo)
+                },
+                onInstagramStoryLike: { mediaId, liked in
+                    try await container.storyBarViewModel.setInstagramStoryLiked(mediaId: mediaId, liked: liked)
+                },
+                loadInstagramStoryViewers: { mediaId, maxID in
+                    try await container.storyBarViewModel.loadInstagramStoryViewers(mediaId: mediaId, maxID: maxID)
+                },
+                loadInstagramReel: { reelId in
+                    await container.storyBarViewModel.loadInstagramReel(id: reelId)
+                },
+            )
+        }
         .fullScreenCover(isPresented: $showingStoryComposer) {
             StoryComposerView(onMentionSearch: { query in
                 await container.feedViewModel.service.searchProfiles(query: query, networks: [.instagram])
@@ -141,6 +174,7 @@ public struct ContentView: View {
                     onRefresh: { await refreshFeedAndStories(container: container) },
                     isShowingDetail: $isShowingFeedDetail,
                     showingStoryComposer: $showingStoryComposer,
+                    storyViewerSelection: $storyViewerSelection,
                 )
                 .homeTitleStrip(model: homeTitles, page: .social)
             }

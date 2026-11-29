@@ -562,6 +562,9 @@ public struct InstagramStorySlide: Identifiable, Hashable, Sendable {
     public let ownerId: String
     public let takenAt: Double
     public let isLiked: Bool
+    /// Only on the viewer's own stories: how many have seen it, and the avatars of a few of them.
+    public let viewerCount: Int?
+    public let viewerAvatarURLs: [URL]
 
     public init(
         id: String,
@@ -577,6 +580,8 @@ public struct InstagramStorySlide: Identifiable, Hashable, Sendable {
         ownerId: String = "",
         takenAt: Double = 0,
         isLiked: Bool = false,
+        viewerCount: Int? = nil,
+        viewerAvatarURLs: [URL] = [],
     ) {
         self.id = id
         self.imageURL = imageURL
@@ -591,6 +596,38 @@ public struct InstagramStorySlide: Identifiable, Hashable, Sendable {
         self.ownerId = ownerId
         self.takenAt = takenAt
         self.isLiked = isLiked
+        self.viewerCount = viewerCount
+        self.viewerAvatarURLs = viewerAvatarURLs
+    }
+}
+
+/// Someone who viewed one of the viewer's own stories.
+public struct InstagramStoryViewer: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let username: String
+    public let fullName: String?
+    public let avatarURL: URL?
+    public let hasLiked: Bool
+
+    public init(id: String, username: String, fullName: String?, avatarURL: URL?, hasLiked: Bool) {
+        self.id = id
+        self.username = username
+        self.fullName = fullName
+        self.avatarURL = avatarURL
+        self.hasLiked = hasLiked
+    }
+}
+
+/// One page of a story's viewers, newest first; `nextMaxID` continues the list.
+public struct InstagramStoryViewersPage: Sendable {
+    public let viewers: [InstagramStoryViewer]
+    public let nextMaxID: String?
+    public let totalCount: Int?
+
+    public init(viewers: [InstagramStoryViewer], nextMaxID: String?, totalCount: Int?) {
+        self.viewers = viewers
+        self.nextMaxID = nextMaxID
+        self.totalCount = totalCount
     }
 }
 

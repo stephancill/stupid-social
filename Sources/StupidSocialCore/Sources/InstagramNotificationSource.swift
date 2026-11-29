@@ -47,6 +47,13 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
         try await client.deleteStory(mediaId: mediaId, isVideo: isVideo)
     }
 
+    /// Who viewed one of the account's own stories, a page at a time.
+    public func storyViewers(mediaId: String, maxID: String?) async throws -> InstagramStoryViewersPage {
+        try await reportingStatus {
+            try await client.storyViewers(mediaId: mediaId, maxID: maxID)
+        }
+    }
+
     public func fetchNotifications(reason: RefreshReason) async throws -> [NotificationItem] {
         if reason != .manual, let lastNotifications, Date().timeIntervalSince(lastNotifications.fetchedAt) < Self.automaticRefreshInterval {
             return lastNotifications.items
@@ -225,6 +232,8 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
                 ownerId: String(fetched?.user?.pk ?? userId),
                 takenAt: media.takenAt ?? 0,
                 isLiked: media.hasLiked ?? false,
+                viewerCount: media.viewerCount,
+                viewerAvatarURLs: media.viewers?.compactMap { $0.profilePicURL.flatMap(URL.init) } ?? [],
             ))
         }
         guard !slides.isEmpty else { throw SourceError.serviceError("These stories are no longer available.") }
