@@ -41,13 +41,9 @@ struct StoryComposerView: View {
     @Environment(\.dismiss) private var dismiss
     let onPost: (Data, Int, Int, String, [InstagramStoryMentionPlacement], Bool) async throws -> Void
     let onMentionSearch: (String) async -> [NetworkProfile]
-    @State private var selectedPhoto: PhotosPickerItem?
-    @State private var selectedImageData: Data?
-    /// The image's pinch scale and drag offset (canvas points), applied to the preview and the rendered story.
-    @State private var imageScale: CGFloat = 1
-    @State private var imageOffset: CGSize = .zero
-    @GestureState private var imageGestureScale: CGFloat = 1
-    @GestureState private var imageGestureOffset: CGSize = .zero
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    /// The picked images, bottom to top.
+    @State private var imageLayers: [StoryImageLayer] = []
     @State private var canvasSize = CGSize(width: 390, height: 844)
     @State private var background = StoryComposerBackground.default
     @State private var captions: [StoryCaption] = []
@@ -85,20 +81,15 @@ struct StoryComposerView: View {
                             clearFocusedCaption()
                         }
 
-                    if let selectedImage {
-                        selectedImage
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(currentImageScale)
-                            .offset(currentImageOffset)
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                clearFocusedCaption()
-                            }
-                            .gesture(imageGesture)
-                            .accessibilityLabel("Story image")
-                    } else if !hasComposerElements {
+                    ForEach($imageLayers) { $layer in
+                        StoryImageLayerView(layer: $layer, canvasSize: proxy.size) {
+                            clearFocusedCaption()
+                            bringToFront(layer.id)
+                        }
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                    }
+
+                    if imageLayers.isEmpty, !hasComposerElements {
                         emptyCanvas
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .contentShape(Rectangle())
@@ -190,7 +181,7 @@ struct StoryComposerView: View {
                     Spacer()
 
                     VStack(spacing: 12) {
-                        PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                        PhotosPicker(selection: $selectedPhotos, maxSelectionCount: 10, matching: .images) {
                             ComposerToolbarIcon(systemName: "photo")
                         }
                         .buttonStyle(.plain)
@@ -239,8 +230,8 @@ struct StoryComposerView: View {
                 }
             }
         }
-        .task(id: selectedPhoto) {
-            await loadSelectedPhoto()
+        .task(id: selectedPhotos) {
+            await addSelectedPhotos()
         }
         .alert("Image Selection Failed", isPresented: errorBinding) {
             Button("OK", role: .cancel) {
@@ -279,47 +270,8 @@ struct StoryComposerView: View {
         .padding(.horizontal, 32)
     }
 
-    private var selectedImage: Image? {
-        guard let selectedImageData else { return nil }
-        guard let image = UIImage(data: selectedImageData) else { return nil }
-        return Image(uiImage: image)
-    }
-
-    private var currentImageScale: CGFloat {
-        Self.clampedImageScale(imageScale * imageGestureScale)
-    }
-
-    private var currentImageOffset: CGSize {
-        CGSize(width: imageOffset.width + imageGestureOffset.width, height: imageOffset.height + imageGestureOffset.height)
-    }
-
-    private static func clampedImageScale(_ scale: CGFloat) -> CGFloat {
-        min(max(scale, 0.2), 8)
-    }
-
-    /// Drag to move the image and pinch to resize it, together.
-    private var imageGesture: some Gesture {
-        SimultaneousGesture(
-            DragGesture()
-                .updating($imageGestureOffset) { value, state, _ in
-                    state = value.translation
-                }
-                .onEnded { value in
-                    imageOffset.width += value.translation.width
-                    imageOffset.height += value.translation.height
-                },
-            MagnifyGesture()
-                .updating($imageGestureScale) { value, state, _ in
-                    state = value.magnification
-                }
-                .onEnded { value in
-                    imageScale = Self.clampedImageScale(imageScale * value.magnification)
-                },
-        )
-    }
-
     private var hasComposerElements: Bool {
-        selectedImageData != nil || !captions.isEmpty || background != .default
+        !imageLayers.isEmpty || !captions.isEmpty || background != .default
     }
 
     private var errorBinding: Binding<Bool> {
@@ -353,15 +305,40 @@ struct StoryComposerView: View {
         caption.text.isEmpty ? "Text" : caption.text
     }
 
-    private func loadSelectedPhoto() async {
-        guard let selectedPhoto else { return }
-        do {
-            selectedImageData = try await selectedPhoto.loadTransferable(type: Data.self)
-            imageScale = 1
-            imageOffset = .zero
-        } catch {
-            selectionError = "Could not load the selected image."
+    /// Adds the picked photos above the current layers, then clears the selection so the picker starts empty next time.
+    /// A lone first image fills the canvas; otherwise each comes in smaller and stepped down-right, so they don't stack exactly.
+    private func addSelectedPhotos() async {
+        guard !selectedPhotos.isEmpty else { return }
+        let items = selectedPhotos
+        var images: [UIImage] = []
+        var failed = 0
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                images.append(image)
+            } else {
+                failed += 1
+            }
         }
+        guard !Task.isCancelled else { return }
+        let isLoneFirst = imageLayers.isEmpty && images.count == 1
+        let start = imageLayers.count
+        for (index, image) in images.enumerated() {
+            let step = CGFloat((start + index) % 5 - 2) * 24
+            imageLayers.append(StoryImageLayer(
+                image: image,
+                scale: isLoneFirst ? 1 : 0.6,
+                offset: isLoneFirst ? .zero : CGSize(width: step, height: step),
+            ))
+        }
+        selectedPhotos = []
+        if failed > 0 {
+            selectionError = failed == items.count ? "Could not load the selected images." : "Could not load \(failed) of the selected images."
+        }
+    }
+
+    private func bringToFront(_ id: UUID) {
+        guard let index = imageLayers.firstIndex(where: { $0.id == id }), index != imageLayers.count - 1 else { return }
+        imageLayers.append(imageLayers.remove(at: index))
     }
 
     private func addText() {
@@ -636,7 +613,6 @@ struct StoryComposerView: View {
 
         func renderedStoryImage() -> UIImage? {
             guard hasComposerElements else { return nil }
-            let image = selectedImageData.flatMap(UIImage.init(data:))
 
             let outputSize = CGSize(width: 1080, height: 1920)
             let format = UIGraphicsImageRendererFormat()
@@ -651,11 +627,13 @@ struct StoryComposerView: View {
                 let yScale = outputSize.height / max(canvasSize.height, 1)
 
                 // Moved and resized as on screen, offsets mapped the way captions' are.
-                image?.drawAspectFit(
-                    in: CGRect(origin: .zero, size: outputSize),
-                    scale: imageScale,
-                    offset: CGSize(width: imageOffset.width * xScale, height: imageOffset.height * yScale),
-                )
+                for layer in imageLayers {
+                    layer.image.drawAspectFit(
+                        in: CGRect(origin: .zero, size: outputSize),
+                        scale: layer.scale,
+                        offset: CGSize(width: layer.offset.width * xScale, height: layer.offset.height * yScale),
+                    )
+                }
                 let textScale = min(xScale, yScale)
                 let maxTextWidth = min(canvasSize.width - 88, 420) * xScale
 
@@ -736,6 +714,69 @@ struct StoryComposerView: View {
         }
     }
 #endif
+
+private struct StoryImageLayer: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    /// Pinch scale over the aspect-fit size, and drag offset in canvas points, applied to the preview and the render.
+    var scale: CGFloat
+    var offset: CGSize
+
+    static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, 0.2), 8)
+    }
+}
+
+/// One picked image: drag moves it and pinch resizes it, together. Only the image itself takes touches, so the
+/// layers under it and the canvas around it stay reachable.
+private struct StoryImageLayerView: View {
+    @Binding var layer: StoryImageLayer
+    let canvasSize: CGSize
+    let onInteract: () -> Void
+    @GestureState private var gestureScale: CGFloat = 1
+    @GestureState private var gestureOffset: CGSize = .zero
+
+    var body: some View {
+        Image(uiImage: layer.image)
+            .resizable()
+            .frame(width: fittedSize.width, height: fittedSize.height)
+            .contentShape(Rectangle())
+            .scaleEffect(StoryImageLayer.clampedScale(layer.scale * gestureScale))
+            .offset(x: layer.offset.width + gestureOffset.width, y: layer.offset.height + gestureOffset.height)
+            .onTapGesture(perform: onInteract)
+            .gesture(gesture)
+            .accessibilityLabel("Story image")
+    }
+
+    private var fittedSize: CGSize {
+        let size = layer.image.size
+        guard size.width > 0, size.height > 0 else { return .zero }
+        let fit = min(canvasSize.width / size.width, canvasSize.height / size.height)
+        return CGSize(width: size.width * fit, height: size.height * fit)
+    }
+
+    private var gesture: some Gesture {
+        SimultaneousGesture(
+            DragGesture()
+                .updating($gestureOffset) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    layer.offset.width += value.translation.width
+                    layer.offset.height += value.translation.height
+                    onInteract()
+                },
+            MagnifyGesture()
+                .updating($gestureScale) { value, state, _ in
+                    state = value.magnification
+                }
+                .onEnded { value in
+                    layer.scale = StoryImageLayer.clampedScale(layer.scale * value.magnification)
+                    onInteract()
+                },
+        )
+    }
+}
 
 private struct StoryCaption: Identifiable, Equatable {
     let id = UUID()
