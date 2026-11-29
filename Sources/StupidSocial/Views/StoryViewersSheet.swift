@@ -1,10 +1,11 @@
 import StupidSocialCore
 import SwiftUI
 
-/// Who viewed one of the user's own Instagram stories, as Instagram's "Who viewed this story": each viewer's
-/// picture (a heart on it when they liked the story), username and name, loaded a page at a time.
+/// Who viewed one of the user's own Instagram stories, as Instagram's "Who viewed this story", in the rows a
+/// notification's People use: a heart on those who liked it, each opening the person's profile. Loaded a page at a time.
 struct StoryViewersSheet: View {
     let slide: InstagramStorySlide
+    let feedService: FeedService
     let load: (String, String?) async throws -> InstagramStoryViewersPage
 
     @Environment(\.dismiss) private var dismiss
@@ -21,10 +22,21 @@ struct StoryViewersSheet: View {
                 if !viewers.isEmpty {
                     Section("Who viewed this story") {
                         ForEach(viewers) { viewer in
-                            StoryViewerRow(viewer: viewer)
-                                .onAppear {
-                                    if viewer.id == viewers.last?.id { loadMore() }
-                                }
+                            let actor = NotificationActor(
+                                id: viewer.id,
+                                network: .instagram,
+                                username: viewer.username,
+                                displayName: viewer.fullName,
+                                avatarURL: viewer.avatarURL,
+                            )
+                            NavigationLink {
+                                ProfileDetailView(actor: actor, feedService: feedService)
+                            } label: {
+                                PersonRow(actor: actor, liked: viewer.hasLiked)
+                            }
+                            .onAppear {
+                                if viewer.id == viewers.last?.id { loadMore() }
+                            }
                         }
                         if nextMaxID != nil {
                             ProgressView()
@@ -88,49 +100,5 @@ struct StoryViewersSheet: View {
             }
             isLoading = false
         }
-    }
-}
-
-private struct StoryViewerRow: View {
-    let viewer: InstagramStoryViewer
-
-    var body: some View {
-        HStack(spacing: 12) {
-            ActorAvatar(
-                actor: NotificationActor(
-                    id: viewer.id,
-                    network: .instagram,
-                    username: viewer.username,
-                    displayName: viewer.fullName,
-                    avatarURL: viewer.avatarURL,
-                ),
-                size: 44,
-            )
-            .overlay(alignment: .bottomTrailing) {
-                if viewer.hasLiked {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 18, height: 18)
-                        .background(.red, in: Circle())
-                        .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
-                        .offset(x: 3, y: 3)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(viewer.username)
-                    .font(.body.weight(.semibold))
-                    .lineLimit(1)
-                if let fullName = viewer.fullName {
-                    Text(fullName)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityValue(viewer.hasLiked ? "Liked your story" : "")
     }
 }

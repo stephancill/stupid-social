@@ -35,7 +35,7 @@ Sources/
       CookieLoginWebView.swift      # LoginSheet scaffold and the cookie-capturing login page (GitHub, X)
       LoginConnectionForm.swift     # Shared add/settings form for web-login networks (X, Instagram, Spotify, GitHub)
       UnifiedStoryViewer.swift      # Full-screen unified story viewer
-      StoryViewersSheet.swift       # Who viewed one of your Instagram stories, with likes
+      StoryViewersSheet.swift       # Who viewed one of your Instagram stories (PersonRow, likes), opening profiles
       SpotifyPulseRing.swift        # Shared phase-driven pulse ring
       InstagramConnectionView.swift # Instagram credential setup
       InstagramLoginWebView.swift   # Instagram WebView login

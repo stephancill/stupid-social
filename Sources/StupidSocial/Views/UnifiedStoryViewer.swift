@@ -246,7 +246,7 @@ struct UnifiedStoryViewer: View {
             #endif
         }
         .sheet(item: $viewersSlide, onDismiss: resumeCurrentStoryIfNeeded) { slide in
-            StoryViewersSheet(slide: slide, load: loadInstagramStoryViewers)
+            StoryViewersSheet(slide: slide, feedService: feedService, load: loadInstagramStoryViewers)
                 .presentationDetents([.medium, .large])
         }
         .confirmationDialog("Delete Story?", isPresented: deleteConfirmationBinding, titleVisibility: .visible) {

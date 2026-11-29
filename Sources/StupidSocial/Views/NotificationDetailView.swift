@@ -440,8 +440,11 @@ private struct MessagePreviewImage: View {
     }
 }
 
-private struct PersonRow: View {
+/// A person in a list: their picture, network and name, and when they acted or a heart when they liked something.
+/// Used by a notification's People and a story's viewers.
+struct PersonRow: View {
     let actor: NotificationActor
+    var liked = false
     @AppStorage("redactionEnabled") private var redactionEnabled = false
 
     var body: some View {
@@ -457,6 +460,12 @@ private struct PersonRow: View {
             }
 
             Spacer()
+
+            if liked {
+                Image(systemName: "heart.fill")
+                    .foregroundStyle(.red)
+                    .accessibilityLabel("Liked")
+            }
 
             if let actorTimestamp = actor.timestamp {
                 Text(actorTimestamp.compactRelativeTime)
