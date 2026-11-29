@@ -271,6 +271,7 @@ final class NotificationRouter: ObservableObject {
             try await service.send(text: text, serverURL: serverURL, roomId: roomId, replyTo: replyTo)
             AppMetrics.notificationReplied(network: .apron, error: nil)
             clearNotifications(thread: ApronPushNotification.threadIdentifier(serverURL: serverURL, roomId: roomId))
+            markRowRead(destination)
         } catch {
             AppMetrics.notificationReplied(network: .apron, error: error)
             let content = UNMutableNotificationContent()
@@ -292,9 +293,14 @@ final class NotificationRouter: ObservableObject {
     func sendTelegramReply(_ text: String, to pushed: TelegramPeer, replyTo: Int32?, title: String) async {
         do {
             let (client, peer) = try await telegramChat(pushed)
-            _ = try await client.send(peer: peer, text: text, replyTo: replyTo)
+            let sentId = try await client.send(peer: peer, text: text, replyTo: replyTo)
             AppMetrics.notificationReplied(network: .telegram, error: nil)
             clearTelegramNotifications(Self.telegramThread(pushed))
+            // Answering a message means it was read. The reply was sent, so failing to mark read isn't reported.
+            if let sentId {
+                try? await client.markRead(peer: peer, maxId: sentId)
+            }
+            markRowRead(.telegram(peer: pushed))
         } catch {
             AppMetrics.notificationReplied(network: .telegram, error: error)
             let content = UNMutableNotificationContent()
@@ -328,6 +334,14 @@ final class NotificationRouter: ObservableObject {
             }
         }
         throw TelegramReplyError.chatNotFound
+    }
+
+    /// Clears the chat's unread count in the Chats list after a notification reply marked it read, rather than
+    /// waiting for the network's next rows.
+    private func markRowRead(_ destination: ChatDestination) {
+        guard let chatList, var row = chatList.chat(for: destination), row.unreadCount > 0 else { return }
+        row.unreadCount = 0
+        chatList.updateChats([row])
     }
 
     private func clearTelegramNotifications(_ thread: String) {
