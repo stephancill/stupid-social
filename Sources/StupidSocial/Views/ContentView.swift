@@ -11,6 +11,7 @@ public struct ContentView: View {
     @AppStorage("homePage") private var page = HomePage.social
     @State private var isShowingChat = false
     @State private var isShowingFeedDetail = false
+    @State private var showingStoryComposer = false
     @State private var homeTitles = HomeTitleStripModel()
     @ObservedObject private var notificationRouter = NotificationRouter.shared
 
@@ -104,6 +105,15 @@ public struct ContentView: View {
                 .presentationDetents([.medium])
             }
         }
+        // Presented from here and not from the feed, a page in the pager: there, presenting the composer's photo
+        // picker tore down the cover, so the picker closed as soon as it opened and the composer lost its state.
+        .fullScreenCover(isPresented: $showingStoryComposer) {
+            StoryComposerView(onMentionSearch: { query in
+                await container.feedViewModel.service.searchProfiles(query: query, networks: [.instagram])
+            }) { imageData, width, height, mimeType, mentions, closeFriends in
+                try await container.storyBarViewModel.postInstagramStory(imageData: imageData, width: width, height: height, mimeType: mimeType, mentions: mentions, closeFriends: closeFriends)
+            }
+        }
         .onChange(of: notificationRouter.pendingChat, initial: true) { _, request in
             // A tapped notification's chat opens on the Chats side.
             if request != nil {
@@ -130,6 +140,7 @@ public struct ContentView: View {
                     onOpenSettings: { path.append(.settings) },
                     onRefresh: { await refreshFeedAndStories(container: container) },
                     isShowingDetail: $isShowingFeedDetail,
+                    showingStoryComposer: $showingStoryComposer,
                 )
                 .homeTitleStrip(model: homeTitles, page: .social)
             }

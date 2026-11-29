@@ -11,9 +11,10 @@ struct FeedView: View {
     let onRefresh: () async -> Void
     /// Whether a notification's detail is pushed, so the home pager can stop paging.
     @Binding var isShowingDetail: Bool
+    /// The story composer, which `ContentView` presents outside the home pager.
+    @Binding var showingStoryComposer: Bool
     @State private var notificationDetailSelection: DisplayNotificationItem?
     @State private var storyViewerSelection: StoryViewerSelection?
-    @State private var showingStoryComposer = false
     @State private var isPullRefreshing = false
     @State private var filterSelection: Set<AccountFilter> = []
     @Environment(\.openURL) private var openURL
@@ -212,13 +213,6 @@ struct FeedView: View {
                     await storyViewModel.loadInstagramReel(id: reelId)
                 },
             )
-        }
-        .fullScreenCover(isPresented: $showingStoryComposer) {
-            StoryComposerView(onMentionSearch: { query in
-                await viewModel.service.searchProfiles(query: query, networks: [.instagram])
-            }) { imageData, width, height, mimeType, mentions, closeFriends in
-                try await storyViewModel.postInstagramStory(imageData: imageData, width: width, height: height, mimeType: mimeType, mentions: mentions, closeFriends: closeFriends)
-            }
         }
     }
 
