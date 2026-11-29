@@ -5,10 +5,11 @@ name: Announce
 # social room on the Apron demo server. Posts as the bot whose token is the
 # APRON_BOT_TOKEN secret of the announce environment; the bot must have
 # joined the room.
+#
+# Disabled: runs only when started by hand. To turn it back on, restore the
+# push trigger (branches: [main], tags: ['testflight/*']) with a valid token.
 on:
-  push:
-    branches: [main]
-    tags: ['testflight/*']
+  workflow_dispatch:
 
 permissions:
   contents: read
