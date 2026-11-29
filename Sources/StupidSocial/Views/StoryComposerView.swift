@@ -4,6 +4,7 @@ import PhotosUI
 import StupidSocialCore
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
 private enum StoryDestination: CaseIterable, Identifiable {
@@ -87,7 +88,6 @@ struct StoryComposerView: View {
                                 bringToFront(layer.id)
                             } onTap: {
                                 clearFocusedCaption()
-                                bringToFront(layer.id)
                             }
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .zIndex(Double(layer.zOrder))
@@ -747,29 +747,31 @@ private struct StoryImageLayer: Identifiable {
 private struct StoryImageLayerView: View {
     @Binding var layer: StoryImageLayer
     let canvasSize: CGSize
-    let onBegin: () -> Void
+    /// A finger came down on the image.
+    let onTouchDown: () -> Void
     let onTap: () -> Void
 
     var body: some View {
+        // Sized and placed by layout, not `scaleEffect` and `offset`: the UIKit recognizers take touches in the view's
+        // layout frame, so with those every layer took touches as a full-size image at the centre, and the top one
+        // took them all.
         Image(uiImage: layer.image)
             .resizable()
-            .frame(width: fittedSize.width, height: fittedSize.height)
+            .frame(width: fittedSize.width * layer.scale, height: fittedSize.height * layer.scale)
             .contentShape(Rectangle())
-            .scaleEffect(layer.scale)
-            .offset(layer.offset)
             .onTapGesture(perform: onTap)
+            .gesture(StoryLayerTouchDownGesture(onTouchDown: onTouchDown))
             .gesture(StoryLayerPanGesture(
                 onChange: { translation in
                     layer.offset.width += translation.width
                     layer.offset.height += translation.height
                 },
-                onBegin: onBegin,
             ))
             .gesture(StoryLayerPinchGesture(
                 onChange: { factor, location in pinch(by: factor, about: location) },
-                onBegin: onBegin,
             ))
             .accessibilityLabel("Story image")
+            .position(x: canvasSize.width / 2 + layer.offset.width, y: canvasSize.height / 2 + layer.offset.height)
     }
 
     private var fittedSize: CGSize {
@@ -799,10 +801,53 @@ private final class StoryLayerGestureCoordinator: NSObject, UIGestureRecognizerD
     }
 }
 
+/// Fires as the first finger comes down, before a pan or pinch is recognized (those wait for movement), so the
+/// layer goes on top as soon as it's touched. It never takes the touches from the other recognizers.
+private final class TouchDownGestureRecognizer: UIGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        if state == .possible {
+            state = .began
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if numberOfTouches == touches.count {
+            state = .ended
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        state = .cancelled
+    }
+}
+
+private struct StoryLayerTouchDownGesture: UIGestureRecognizerRepresentable {
+    let onTouchDown: () -> Void
+
+    func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
+        StoryLayerGestureCoordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> TouchDownGestureRecognizer {
+        let recognizer = TouchDownGestureRecognizer()
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: TouchDownGestureRecognizer, context _: Context) {
+        if recognizer.state == .began {
+            onTouchDown()
+        }
+    }
+}
+
 /// Reports the pan's movement since the last report, following the centre of every touch down.
 private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
     let onChange: (CGSize) -> Void
-    let onBegin: () -> Void
 
     func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
         StoryLayerGestureCoordinator()
@@ -815,9 +860,6 @@ private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context _: Context) {
-        if recognizer.state == .began {
-            onBegin()
-        }
         guard recognizer.state == .began || recognizer.state == .changed else { return }
         let translation = recognizer.translation(in: recognizer.view)
         recognizer.setTranslation(.zero, in: recognizer.view)
@@ -828,7 +870,6 @@ private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
 /// Reports each pinch step's scale factor and where the fingers are, in the story canvas's coordinates.
 private struct StoryLayerPinchGesture: UIGestureRecognizerRepresentable {
     let onChange: (CGFloat, CGPoint) -> Void
-    let onBegin: () -> Void
 
     func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
         StoryLayerGestureCoordinator()
@@ -841,9 +882,6 @@ private struct StoryLayerPinchGesture: UIGestureRecognizerRepresentable {
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPinchGestureRecognizer, context: Context) {
-        if recognizer.state == .began {
-            onBegin()
-        }
         guard recognizer.state == .began || recognizer.state == .changed else { return }
         let factor = recognizer.scale
         recognizer.scale = 1
