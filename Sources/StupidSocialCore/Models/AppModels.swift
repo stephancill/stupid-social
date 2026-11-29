@@ -649,6 +649,8 @@ public struct InstagramStoryMention: Hashable, Sendable {
     public let username: String
     public let userId: String?
     public let url: URL?
+    /// Where the mention sticker sits on the story, when the story says.
+    public let position: InstagramStickerPosition?
 
     public var actor: NotificationActor? {
         let id = userId ?? username
@@ -661,10 +663,29 @@ public struct InstagramStoryMention: Hashable, Sendable {
         )
     }
 
-    public init(username: String, userId: String?, url: URL?) {
+    public init(username: String, userId: String?, url: URL?, position: InstagramStickerPosition? = nil) {
         self.username = username
         self.userId = userId
         self.url = url
+        self.position = position
+    }
+}
+
+/// A sticker's place on a story, as fractions of the story's 9:16 frame: its centre, its size, and its rotation
+/// in degrees, clockwise.
+public struct InstagramStickerPosition: Hashable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public let rotation: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double, rotation: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rotation = rotation
     }
 }
 

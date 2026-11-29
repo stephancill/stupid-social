@@ -381,8 +381,33 @@ struct InstagramStoryMusicAssetInfo: Decodable {
     }
 }
 
+/// A sticker's `x`, `y` (centre), `width`, `height` and `rotation`, as both mention sticker kinds carry them.
+struct InstagramStickerGeometry: Decodable {
+    let x: Double?
+    let y: Double?
+    let width: Double?
+    let height: Double?
+    let rotation: Double?
+
+    var position: InstagramStickerPosition? {
+        guard let x, let y, let width, let height, width > 0, height > 0 else { return nil }
+        return InstagramStickerPosition(x: x, y: y, width: width, height: height, rotation: rotation ?? 0)
+    }
+}
+
 struct InstagramStoryMentionSticker: Decodable {
     let user: InstagramStoryMentionUser?
+    let geometry: InstagramStickerGeometry?
+
+    enum CodingKeys: String, CodingKey {
+        case user
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        user = try container.decodeIfPresent(InstagramStoryMentionUser.self, forKey: .user)
+        geometry = try? InstagramStickerGeometry(from: decoder)
+    }
 
     var mention: InstagramStoryMention? {
         guard let username = user?.username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty else {
@@ -392,6 +417,7 @@ struct InstagramStoryMentionSticker: Decodable {
             username: username,
             userId: user?.pk.map(String.init),
             url: URL(string: "https://www.instagram.com/\(username)/"),
+            position: geometry?.position,
         )
     }
 }
@@ -403,13 +429,21 @@ struct InstagramStoryMentionUser: Decodable {
 
 struct InstagramStoryBloksSticker: Decodable {
     let bloksSticker: InstagramStoryBloksStickerPayload?
+    let geometry: InstagramStickerGeometry?
 
     enum CodingKeys: String, CodingKey {
         case bloksSticker = "bloks_sticker"
     }
 
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bloksSticker = try container.decodeIfPresent(InstagramStoryBloksStickerPayload.self, forKey: .bloksSticker)
+        geometry = try? InstagramStickerGeometry(from: decoder)
+    }
+
     var mention: InstagramStoryMention? {
-        bloksSticker?.stickerData?.igMention?.mention
+        guard let mention = bloksSticker?.stickerData?.igMention?.mention else { return nil }
+        return InstagramStoryMention(username: mention.username, userId: mention.userId, url: mention.url, position: geometry?.position)
     }
 }
 

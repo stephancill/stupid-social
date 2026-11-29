@@ -36,6 +36,9 @@ struct UnifiedStoryViewer: View {
     @State private var lastSlideIndexByItemID: [String: Int] = [:]
     @State private var elapsedTime: Double = 0
     @State private var isPaused: Bool = false
+    /// A screen pushed over the story (a mentioned person's profile): the story holds still until it's back, or
+    /// its timer ran on underneath and the slide's end closed the viewer, profile and all.
+    @State private var isCoveredByPushedScreen = false
     @State private var seenItems: Set<Int>
     @State private var touchStartedAt: Date?
 
@@ -161,6 +164,11 @@ struct UnifiedStoryViewer: View {
                 .gesture(storyGesture(width: geo.size.width))
                 // Over the gesture rather than inside it: the story's drag gesture (minimum distance 0) took the
                 // button's touches, so it never fired.
+                .overlay {
+                    if let slide = currentInstagramSlide, !slide.isVideo {
+                        StoryInlineMentionLinks(mentions: slide.mentions.filter { $0.position != nil }, feedService: feedService)
+                    }
+                }
                 .overlay(alignment: .bottomLeading) {
                     if canDeleteCurrentInstagramStory, let slide = currentInstagramSlide {
                         ownStoryActivityButton(slide: slide)
@@ -168,8 +176,17 @@ struct UnifiedStoryViewer: View {
                 }
             }
             .background(keyboardShortcutButtons)
+            .onAppear {
+                guard isCoveredByPushedScreen else { return }
+                isCoveredByPushedScreen = false
+                if !isPaused { player?.play() }
+            }
+            .onDisappear {
+                isCoveredByPushedScreen = true
+                player?.pause()
+            }
             #if os(iOS)
-                .toolbar(.hidden, for: .navigationBar)
+            .toolbar(.hidden, for: .navigationBar)
             #endif
         }
         .onAppear {
@@ -202,7 +219,7 @@ struct UnifiedStoryViewer: View {
             prepareForCurrentItem()
         }
         .onReceive(Timer.publish(every: frameInterval, on: .main, in: .common).autoconnect()) { _ in
-            guard !isPaused else { return }
+            guard !isPaused, !isCoveredByPushedScreen else { return }
             guard viewerItems.indices.contains(currentItemIndex) else { return }
 
             if case .spotify = viewerItems[currentItemIndex] {
@@ -1776,8 +1793,10 @@ private struct GitHubStoryContent: View {
                         musicMetadataView(music)
                     }
 
-                    if !slide.mentions.isEmpty || !slide.links.isEmpty {
-                        storyMetadataLinks(mentions: slide.mentions, links: slide.links, feedService: feedService)
+                    // On a photo, placed mentions are links where they're drawn; the rest stay chips.
+                    let chipMentions = slide.isVideo ? slide.mentions : slide.mentions.filter { $0.position == nil }
+                    if !chipMentions.isEmpty || !slide.links.isEmpty {
+                        storyMetadataLinks(mentions: chipMentions, links: slide.links, feedService: feedService)
                     }
 
                     if let embedURL = slide.embedURL {
@@ -2099,4 +2118,53 @@ private func playStoryLikeHaptic() {
     #if os(iOS)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     #endif
+}
+
+/// Mentions as links where the story draws them, as Instagram shows them: an underline under the sticker's text
+/// that opens the person's profile, placed in the photo's fitted 9:16 frame and turned with the sticker. In the
+/// viewer's overlay, above the story's tap and swipe gesture, which took the links' touches inside it.
+private struct StoryInlineMentionLinks: View {
+    let mentions: [InstagramStoryMention]
+    let feedService: FeedService
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = Self.mediaFrame(in: proxy.size)
+            ForEach(mentions, id: \.self) { mention in
+                if let position = mention.position, let actor = mention.actor {
+                    let width = position.width * frame.width
+                    let height = position.height * frame.height
+                    NavigationLink {
+                        ProfileDetailView(actor: actor, feedService: feedService)
+                    } label: {
+                        Rectangle()
+                            .fill(.clear)
+                            .overlay(alignment: .bottom) {
+                                // The sticker's box runs a little below its text.
+                                Capsule()
+                                    .fill(.white)
+                                    .frame(height: 2)
+                                    .shadow(color: .black.opacity(0.5), radius: 1)
+                                    .padding(.bottom, height * 0.12)
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: width, height: height)
+                    .rotationEffect(.degrees(position.rotation))
+                    .position(x: frame.minX + position.x * frame.width, y: frame.minY + position.y * frame.height)
+                    .accessibilityLabel("@\(mention.username)")
+                    .accessibilityHint("Opens their profile")
+                }
+            }
+        }
+    }
+
+    /// Where a 9:16 story sits in `size` when fitted, as the photo is shown.
+    static func mediaFrame(in size: CGSize) -> CGRect {
+        let aspect: CGFloat = 9 / 16
+        let width = min(size.width, size.height * aspect)
+        let height = width / aspect
+        return CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
+    }
 }

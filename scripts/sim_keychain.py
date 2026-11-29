@@ -9,11 +9,14 @@ only when a keychain write fails. Dependency-free apart from Xcode's command lin
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import subprocess
 from pathlib import Path
 from typing import Any
 
+# The simulator to read: SIM_UDID when several are booted, otherwise the only booted one.
+SIMULATOR = os.environ.get("SIM_UDID", "booted")
 BUNDLE_ID = "tech.stupid.StupidSocial"
 APP_GROUP = "group.tech.stupid.StupidSocial"
 SCRIPTS = Path(__file__).resolve().parent
@@ -41,7 +44,7 @@ def load_credentials(network: str, account_id: str | None = None) -> dict[str, A
 
 def _preferences() -> dict[str, Any]:
     container = subprocess.check_output(
-        ["xcrun", "simctl", "get_app_container", "booted", BUNDLE_ID, "data"], text=True
+        ["xcrun", "simctl", "get_app_container", SIMULATOR, BUNDLE_ID, "data"], text=True
     ).strip()
     with open(Path(container) / "Library/Preferences" / f"{BUNDLE_ID}.plist", "rb") as handle:
         return plistlib.load(handle)
@@ -64,7 +67,7 @@ def _single_account_id(prefs: dict[str, Any], network: str) -> str:
 
 def _keychain_item(account: str) -> bytes | None:
     result = subprocess.run(
-        ["xcrun", "simctl", "spawn", "booted", str(_helper()), account], capture_output=True
+        ["xcrun", "simctl", "spawn", SIMULATOR, str(_helper()), account], capture_output=True
     )
     if result.returncode == 2:
         return None
