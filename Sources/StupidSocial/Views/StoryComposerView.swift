@@ -54,6 +54,9 @@ struct StoryComposerView: View {
     @State private var postingDestination: StoryDestination?
     @State private var composerMessage: String?
     @State private var captionTrashVisible = false
+    /// The image being dragged, which shows the trash target, and whether the finger is over the target.
+    @State private var draggedImageID: UUID?
+    @State private var imageOverTrash = false
     @State private var mentionQuery: MentionQuery?
     @State private var mentionResults: [NetworkProfile] = []
     @State private var isSearchingMentions = false
@@ -84,16 +87,25 @@ struct StoryComposerView: View {
 
                     ZStack {
                         ForEach($imageLayers) { $layer in
-                            StoryImageLayerView(layer: $layer, canvasSize: proxy.size) {
-                                bringToFront(layer.id)
-                            } onTap: {
-                                clearFocusedCaption()
-                            }
+                            StoryImageLayerView(
+                                layer: $layer,
+                                canvasSize: proxy.size,
+                                onTouchDown: { bringToFront(layer.id) },
+                                onTap: { clearFocusedCaption() },
+                                onDrag: { location in imageDragged(layer.id, to: location, in: proxy.size) },
+                                onDragEnded: { location in imageDragEnded(layer.id, at: location, in: proxy.size) },
+                            )
+                            .opacity(draggedImageID == layer.id && imageOverTrash ? 0.5 : 1)
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .zIndex(Double(layer.zOrder))
                         }
                     }
                     .coordinateSpace(.named(StoryImageLayer.canvasSpace))
+
+                    if draggedImageID != nil {
+                        StoryTrashTarget(isActive: imageOverTrash, canvasSize: proxy.size)
+                            .zIndex(3)
+                    }
 
                     if imageLayers.isEmpty, !hasComposerElements {
                         emptyCanvas
@@ -225,7 +237,7 @@ struct StoryComposerView: View {
 
                 Spacer()
 
-                if hasComposerElements, !captionTrashVisible {
+                if hasComposerElements, !captionTrashVisible, draggedImageID == nil {
                     HStack(spacing: 12) {
                         ForEach(StoryDestination.allCases) { destination in
                             postButton(destination: destination)
@@ -340,6 +352,20 @@ struct StoryComposerView: View {
         selectedPhotos = []
         if failed > 0 {
             selectionError = failed == items.count ? "Could not load the selected images." : "Could not load \(failed) of the selected images."
+        }
+    }
+
+    private func imageDragged(_ id: UUID, to location: CGPoint, in canvasSize: CGSize) {
+        draggedImageID = id
+        imageOverTrash = StoryTrash.hitFrame(in: canvasSize).contains(location)
+    }
+
+    /// Dropped with the finger over the trash target, the image is deleted.
+    private func imageDragEnded(_ id: UUID, at location: CGPoint, in canvasSize: CGSize) {
+        draggedImageID = nil
+        imageOverTrash = false
+        if StoryTrash.hitFrame(in: canvasSize).contains(location) {
+            imageLayers.removeAll { $0.id == id }
         }
     }
 
@@ -750,6 +776,9 @@ private struct StoryImageLayerView: View {
     /// A finger came down on the image.
     let onTouchDown: () -> Void
     let onTap: () -> Void
+    /// Where the dragging fingers are, in the canvas's coordinates, while the image is dragged and as it's let go.
+    let onDrag: (CGPoint) -> Void
+    let onDragEnded: (CGPoint) -> Void
 
     var body: some View {
         // Sized and placed by layout, not `scaleEffect` and `offset`: the UIKit recognizers take touches in the view's
@@ -762,10 +791,12 @@ private struct StoryImageLayerView: View {
             .onTapGesture(perform: onTap)
             .gesture(StoryLayerTouchDownGesture(onTouchDown: onTouchDown))
             .gesture(StoryLayerPanGesture(
-                onChange: { translation in
+                onChange: { translation, location in
                     layer.offset.width += translation.width
                     layer.offset.height += translation.height
+                    onDrag(location)
                 },
+                onEnd: onDragEnded,
             ))
             .gesture(StoryLayerPinchGesture(
                 onChange: { factor, location in pinch(by: factor, about: location) },
@@ -791,6 +822,43 @@ private struct StoryImageLayerView: View {
             height: anchor.height - (anchor.height - layer.offset.height) * applied,
         )
         layer.scale = scale
+    }
+}
+
+/// The delete target shown at the bottom while a caption or an image is dragged.
+private enum StoryTrash {
+    static let dimension: CGFloat = 76
+
+    static func frame(in size: CGSize) -> CGRect {
+        CGRect(x: (size.width - dimension) / 2, y: size.height - dimension - 54, width: dimension, height: dimension)
+    }
+
+    /// A little larger than the target, so a drop near its edge still counts.
+    static func hitFrame(in size: CGSize) -> CGRect {
+        frame(in: size).insetBy(dx: -14, dy: -14)
+    }
+}
+
+/// The trash target for images, drawn like the captions' UIKit one: red and larger while something is over it.
+private struct StoryTrashTarget: View {
+    let isActive: Bool
+    let canvasSize: CGSize
+
+    var body: some View {
+        let frame = StoryTrash.frame(in: canvasSize)
+        Image(systemName: "trash.fill")
+            .resizable()
+            .scaledToFit()
+            .foregroundStyle(.white)
+            .padding(24)
+            .frame(width: frame.width, height: frame.height)
+            .background(isActive ? Color(uiColor: .systemRed) : .black.opacity(0.55), in: Circle())
+            .overlay(Circle().strokeBorder(.white.opacity(isActive ? 0.9 : 0.35), lineWidth: 2))
+            .scaleEffect(isActive ? 1.12 : 1)
+            .animation(.easeOut(duration: 0.12), value: isActive)
+            .position(x: frame.midX, y: frame.midY)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -845,9 +913,11 @@ private struct StoryLayerTouchDownGesture: UIGestureRecognizerRepresentable {
     }
 }
 
-/// Reports the pan's movement since the last report, following the centre of every touch down.
+/// Reports the pan's movement since the last report, following the centre of every touch down, and where the
+/// fingers are in the story canvas's coordinates.
 private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
-    let onChange: (CGSize) -> Void
+    let onChange: (CGSize, CGPoint) -> Void
+    let onEnd: (CGPoint) -> Void
 
     func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
         StoryLayerGestureCoordinator()
@@ -859,11 +929,18 @@ private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
         return recognizer
     }
 
-    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context _: Context) {
-        guard recognizer.state == .began || recognizer.state == .changed else { return }
-        let translation = recognizer.translation(in: recognizer.view)
-        recognizer.setTranslation(.zero, in: recognizer.view)
-        onChange(CGSize(width: translation.x, height: translation.y))
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let location = context.converter.location(in: .named(StoryImageLayer.canvasSpace))
+        switch recognizer.state {
+        case .began, .changed:
+            let translation = recognizer.translation(in: recognizer.view)
+            recognizer.setTranslation(.zero, in: recognizer.view)
+            onChange(CGSize(width: translation.x, height: translation.y), location)
+        case .ended, .cancelled, .failed:
+            onEnd(location)
+        default:
+            break
+        }
     }
 }
 
@@ -1613,17 +1690,11 @@ private struct BackgroundToolbarIcon: View {
         }
 
         private func captionTrashFrame() -> CGRect {
-            let dimension: CGFloat = 76
-            return CGRect(
-                x: (bounds.width - dimension) / 2,
-                y: bounds.height - dimension - 54,
-                width: dimension,
-                height: dimension,
-            )
+            StoryTrash.frame(in: bounds.size)
         }
 
         private func captionTrashHitFrame() -> CGRect {
-            captionTrashFrame().insetBy(dx: -14, dy: -14)
+            StoryTrash.hitFrame(in: bounds.size)
         }
 
         private func setTrashVisible(_ visible: Bool) {
