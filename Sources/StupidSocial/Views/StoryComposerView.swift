@@ -42,7 +42,7 @@ struct StoryComposerView: View {
     let onPost: (Data, Int, Int, String, [InstagramStoryMentionPlacement], Bool) async throws -> Void
     let onMentionSearch: (String) async -> [NetworkProfile]
     @State private var selectedPhotos: [PhotosPickerItem] = []
-    /// The picked images, bottom to top.
+    /// The picked images, in the order picked; `zOrder` stacks them.
     @State private var imageLayers: [StoryImageLayer] = []
     @State private var canvasSize = CGSize(width: 390, height: 844)
     @State private var background = StoryComposerBackground.default
@@ -81,13 +81,19 @@ struct StoryComposerView: View {
                             clearFocusedCaption()
                         }
 
-                    ForEach($imageLayers) { $layer in
-                        StoryImageLayerView(layer: $layer, canvasSize: proxy.size) {
-                            clearFocusedCaption()
-                            bringToFront(layer.id)
+                    ZStack {
+                        ForEach($imageLayers) { $layer in
+                            StoryImageLayerView(layer: $layer, canvasSize: proxy.size) {
+                                bringToFront(layer.id)
+                            } onTap: {
+                                clearFocusedCaption()
+                                bringToFront(layer.id)
+                            }
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .zIndex(Double(layer.zOrder))
                         }
-                        .frame(width: proxy.size.width, height: proxy.size.height)
                     }
+                    .coordinateSpace(.named(StoryImageLayer.canvasSpace))
 
                     if imageLayers.isEmpty, !hasComposerElements {
                         emptyCanvas
@@ -328,6 +334,7 @@ struct StoryComposerView: View {
                 image: image,
                 scale: isLoneFirst ? 1 : 0.6,
                 offset: isLoneFirst ? .zero : CGSize(width: step, height: step),
+                zOrder: (imageLayers.map(\.zOrder).max() ?? 0) + 1,
             ))
         }
         selectedPhotos = []
@@ -337,8 +344,10 @@ struct StoryComposerView: View {
     }
 
     private func bringToFront(_ id: UUID) {
-        guard let index = imageLayers.firstIndex(where: { $0.id == id }), index != imageLayers.count - 1 else { return }
-        imageLayers.append(imageLayers.remove(at: index))
+        let top = imageLayers.map(\.zOrder).max() ?? 0
+        guard let index = imageLayers.firstIndex(where: { $0.id == id }),
+              imageLayers.contains(where: { $0.id != id && $0.zOrder >= imageLayers[index].zOrder }) else { return }
+        imageLayers[index].zOrder = top + 1
     }
 
     private func addText() {
@@ -627,7 +636,7 @@ struct StoryComposerView: View {
                 let yScale = outputSize.height / max(canvasSize.height, 1)
 
                 // Moved and resized as on screen, offsets mapped the way captions' are.
-                for layer in imageLayers {
+                for layer in imageLayers.sorted(by: { $0.zOrder < $1.zOrder }) {
                     layer.image.drawAspectFit(
                         in: CGRect(origin: .zero, size: outputSize),
                         scale: layer.scale,
@@ -721,30 +730,45 @@ private struct StoryImageLayer: Identifiable {
     /// Pinch scale over the aspect-fit size, and drag offset in canvas points, applied to the preview and the render.
     var scale: CGFloat
     var offset: CGSize
+    /// Stacking order: the layer touched last is on top, without reordering the list mid-gesture.
+    var zOrder = 0
+
+    static let canvasSpace = "storyCanvas"
 
     static func clampedScale(_ scale: CGFloat) -> CGFloat {
         min(max(scale, 0.2), 8)
     }
 }
 
-/// One picked image: drag moves it and pinch resizes it, together. Only the image itself takes touches, so the
-/// layers under it and the canvas around it stay reachable.
+/// One picked image. Pan and pinch work together, as in Instagram: the pan follows the fingers' centre and each
+/// pinch step scales about it, so the point under the fingers stays there. UIKit recognizers, since SwiftUI's
+/// `DragGesture` follows a single touch and doesn't move the image during a two-finger pinch. Only the image itself
+/// takes touches, so the layers under it and the canvas around it stay reachable.
 private struct StoryImageLayerView: View {
     @Binding var layer: StoryImageLayer
     let canvasSize: CGSize
-    let onInteract: () -> Void
-    @GestureState private var gestureScale: CGFloat = 1
-    @GestureState private var gestureOffset: CGSize = .zero
+    let onBegin: () -> Void
+    let onTap: () -> Void
 
     var body: some View {
         Image(uiImage: layer.image)
             .resizable()
             .frame(width: fittedSize.width, height: fittedSize.height)
             .contentShape(Rectangle())
-            .scaleEffect(StoryImageLayer.clampedScale(layer.scale * gestureScale))
-            .offset(x: layer.offset.width + gestureOffset.width, y: layer.offset.height + gestureOffset.height)
-            .onTapGesture(perform: onInteract)
-            .gesture(gesture)
+            .scaleEffect(layer.scale)
+            .offset(layer.offset)
+            .onTapGesture(perform: onTap)
+            .gesture(StoryLayerPanGesture(
+                onChange: { translation in
+                    layer.offset.width += translation.width
+                    layer.offset.height += translation.height
+                },
+                onBegin: onBegin,
+            ))
+            .gesture(StoryLayerPinchGesture(
+                onChange: { factor, location in pinch(by: factor, about: location) },
+                onBegin: onBegin,
+            ))
             .accessibilityLabel("Story image")
     }
 
@@ -755,26 +779,75 @@ private struct StoryImageLayerView: View {
         return CGSize(width: size.width * fit, height: size.height * fit)
     }
 
-    private var gesture: some Gesture {
-        SimultaneousGesture(
-            DragGesture()
-                .updating($gestureOffset) { value, state, _ in
-                    state = value.translation
-                }
-                .onEnded { value in
-                    layer.offset.width += value.translation.width
-                    layer.offset.height += value.translation.height
-                    onInteract()
-                },
-            MagnifyGesture()
-                .updating($gestureScale) { value, state, _ in
-                    state = value.magnification
-                }
-                .onEnded { value in
-                    layer.scale = StoryImageLayer.clampedScale(layer.scale * value.magnification)
-                    onInteract()
-                },
+    /// Scales by `factor` about `location` (canvas coordinates), keeping that point of the image under it.
+    private func pinch(by factor: CGFloat, about location: CGPoint) {
+        let scale = StoryImageLayer.clampedScale(layer.scale * factor)
+        let applied = scale / layer.scale
+        let anchor = CGSize(width: location.x - canvasSize.width / 2, height: location.y - canvasSize.height / 2)
+        layer.offset = CGSize(
+            width: anchor.width - (anchor.width - layer.offset.width) * applied,
+            height: anchor.height - (anchor.height - layer.offset.height) * applied,
         )
+        layer.scale = scale
+    }
+}
+
+/// Both layer recognizers run together, with each other and with the other layers' and captions' recognizers.
+private final class StoryLayerGestureCoordinator: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
+/// Reports the pan's movement since the last report, following the centre of every touch down.
+private struct StoryLayerPanGesture: UIGestureRecognizerRepresentable {
+    let onChange: (CGSize) -> Void
+    let onBegin: () -> Void
+
+    func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
+        StoryLayerGestureCoordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context _: Context) {
+        if recognizer.state == .began {
+            onBegin()
+        }
+        guard recognizer.state == .began || recognizer.state == .changed else { return }
+        let translation = recognizer.translation(in: recognizer.view)
+        recognizer.setTranslation(.zero, in: recognizer.view)
+        onChange(CGSize(width: translation.x, height: translation.y))
+    }
+}
+
+/// Reports each pinch step's scale factor and where the fingers are, in the story canvas's coordinates.
+private struct StoryLayerPinchGesture: UIGestureRecognizerRepresentable {
+    let onChange: (CGFloat, CGPoint) -> Void
+    let onBegin: () -> Void
+
+    func makeCoordinator(converter _: CoordinateSpaceConverter) -> StoryLayerGestureCoordinator {
+        StoryLayerGestureCoordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPinchGestureRecognizer {
+        let recognizer = UIPinchGestureRecognizer()
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPinchGestureRecognizer, context: Context) {
+        if recognizer.state == .began {
+            onBegin()
+        }
+        guard recognizer.state == .began || recognizer.state == .changed else { return }
+        let factor = recognizer.scale
+        recognizer.scale = 1
+        onChange(factor, context.converter.location(in: .named(StoryImageLayer.canvasSpace)))
     }
 }
 
