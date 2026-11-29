@@ -205,10 +205,21 @@ public final class ApronService {
         session.server.has("activity") && session.server.ext?.readCursorsDisabled != true && hasToken(serverURL: session.serverURL)
     }
 
-    /// Posts text to a room, as a reply to `replyTo` when given, such as from a notification's Reply action.
+    /// Posts text to a room, as a reply to `replyTo` when given, such as from a notification's Reply action, then
+    /// marks the room read up to the sent message: answering a message means it was read. The message was sent
+    /// either way, so a read mark that fails isn't thrown.
     public func send(text: String, serverURL: URL, roomId: String, replyTo: String?) async throws {
         let session = try await session(serverURL: serverURL)
-        _ = try await session.connection.post(method: "message", roomId: roomId, body: ApronMessageBody(text: text), replyTo: replyTo)
+        let sent = try await session.connection.post(method: "message", roomId: roomId, body: ApronMessageBody(text: text), replyTo: replyTo)
+        guard let messageId = sent.messageId, let id = Int64(messageId) else { return }
+        if session.server.has("activity") {
+            do {
+                try await session.connection.markRead(roomId: roomId, messageId: messageId)
+            } catch {
+                return
+            }
+        }
+        readStore.markRead(id, serverURL: serverURL, roomId: roomId, serverTracksCursors: serverTracksCursors(session))
     }
 
     /// Whether the server pushes to this account, so notification settings apply.
