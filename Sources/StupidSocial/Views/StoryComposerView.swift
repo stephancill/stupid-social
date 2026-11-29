@@ -611,26 +611,6 @@ struct StoryComposerView: View {
         }
     }
 
-    private func mentionPlacements() -> [InstagramStoryMentionPlacement] {
-        captions.flatMap { caption in
-            caption.mentions.compactMap { mention in
-                guard caption.text.localizedCaseInsensitiveContains("@\(mention.username)") else { return nil }
-                let x = Double((canvasSize.width / 2 + caption.offset.width) / max(canvasSize.width, 1))
-                let y = Double((canvasSize.height / 2 + caption.offset.height) / max(canvasSize.height, 1))
-                let width = min(max(Double(caption.text.count) * 0.028 * Double(caption.scale), 0.18), 0.82)
-                let height = min(max(0.08 * Double(caption.scale), 0.06), 0.18)
-                return InstagramStoryMentionPlacement(
-                    userId: mention.userId,
-                    username: mention.username,
-                    x: min(max(x, 0), 1),
-                    y: min(max(y, 0), 1),
-                    width: width,
-                    height: height,
-                )
-            }
-        }
-    }
-
     private func showTemporarySaveSuccess() {
         saveSucceeded = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
@@ -646,10 +626,15 @@ struct StoryComposerView: View {
             keyboardHeight = max(0, UIScreen.main.bounds.height - frame.minY)
         }
 
+        /// The posted story's size; mention placements are fractions of it.
+        static var storyOutputSize: CGSize {
+            CGSize(width: 1080, height: 1920)
+        }
+
         func renderedStoryImage() -> UIImage? {
             guard hasComposerElements else { return nil }
 
-            let outputSize = CGSize(width: 1080, height: 1920)
+            let outputSize = Self.storyOutputSize
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
 
@@ -669,16 +654,58 @@ struct StoryComposerView: View {
                         offset: CGSize(width: layer.offset.width * xScale, height: layer.offset.height * yScale),
                     )
                 }
-                let textScale = min(xScale, yScale)
-                let maxTextWidth = min(canvasSize.width - 88, 420) * xScale
-
                 for caption in captions {
-                    drawCaption(caption, in: outputSize, maxTextWidth: maxTextWidth, textScale: textScale, xScale: xScale, yScale: yScale)
+                    drawCaption(caption, in: outputSize)
                 }
             }
         }
 
-        func drawCaption(_ caption: StoryCaption, in outputSize: CGSize, maxTextWidth: CGFloat, textScale: CGFloat, xScale: CGFloat, yScale: CGFloat) {
+        /// Each mention's box where its "@username" is drawn in the posted story, as fractions of it, measured with
+        /// the caption's own layout. Instagram keeps the box and makes it the mention's tap area (in its app and as the
+        /// underline here); estimated from the whole caption's centre and length, it missed the name.
+        func mentionPlacements() -> [InstagramStoryMentionPlacement] {
+            let outputSize = Self.storyOutputSize
+            return captions.flatMap { caption in
+                let layout = captionLayout(caption, in: outputSize)
+                return caption.mentions.compactMap { mention -> InstagramStoryMentionPlacement? in
+                    let range = (layout.text as NSString).range(of: "@\(mention.username)", options: .caseInsensitive)
+                    guard range.location != NSNotFound else { return nil }
+                    let storage = NSTextStorage(string: layout.text, attributes: layout.attributes)
+                    let manager = NSLayoutManager()
+                    let container = NSTextContainer(size: CGSize(width: layout.textRect.width, height: .greatestFiniteMagnitude))
+                    container.lineFragmentPadding = 0
+                    manager.addTextContainer(container)
+                    storage.addLayoutManager(manager)
+                    let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                    let box = manager.boundingRect(forGlyphRange: glyphs, in: container)
+                        .offsetBy(dx: layout.textRect.minX, dy: layout.textRect.minY)
+                    return InstagramStoryMentionPlacement(
+                        userId: mention.userId,
+                        username: mention.username,
+                        x: min(max(Double(box.midX / outputSize.width), 0), 1),
+                        y: min(max(Double(box.midY / outputSize.height), 0), 1),
+                        width: min(Double(box.width / outputSize.width), 1),
+                        height: min(Double(box.height / outputSize.height), 1),
+                    )
+                }
+            }
+        }
+
+        struct CaptionLayout {
+            let text: String
+            let attributes: [NSAttributedString.Key: Any]
+            let backgroundRect: CGRect
+            let textRect: CGRect
+            let cornerRadius: CGFloat
+        }
+
+        /// Where a caption goes in the posted story: on-screen offsets mapped per axis, text scaled with the canvas.
+        func captionLayout(_ caption: StoryCaption, in outputSize: CGSize) -> CaptionLayout {
+            let xScale = outputSize.width / max(canvasSize.width, 1)
+            let yScale = outputSize.height / max(canvasSize.height, 1)
+            let textScale = min(xScale, yScale)
+            let maxTextWidth = min(canvasSize.width - 88, 420) * xScale
+
             let displayText = textDisplay(caption)
             let scaledText = textScale * caption.scale
             let font = caption.fontStyle.uiFont(size: 34 * scaledText)
@@ -706,12 +733,20 @@ struct StoryComposerView: View {
                 y: outputSize.height / 2 + caption.offset.height * yScale,
             )
             let backgroundRect = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
-            let path = UIBezierPath(roundedRect: backgroundRect, cornerRadius: 16 * scaledText)
-            caption.textBackground.uiColor.setFill()
-            path.fill()
+            return CaptionLayout(
+                text: displayText,
+                attributes: attributes,
+                backgroundRect: backgroundRect,
+                textRect: backgroundRect.insetBy(dx: horizontalInset, dy: verticalInset),
+                cornerRadius: 16 * scaledText,
+            )
+        }
 
-            let textRect = backgroundRect.insetBy(dx: horizontalInset, dy: verticalInset)
-            (displayText as NSString).draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes, context: nil)
+        func drawCaption(_ caption: StoryCaption, in outputSize: CGSize) {
+            let layout = captionLayout(caption, in: outputSize)
+            caption.textBackground.uiColor.setFill()
+            UIBezierPath(roundedRect: layout.backgroundRect, cornerRadius: layout.cornerRadius).fill()
+            (layout.text as NSString).draw(with: layout.textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: layout.attributes, context: nil)
         }
     }
 
