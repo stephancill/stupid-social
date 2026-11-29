@@ -43,6 +43,11 @@ struct StoryComposerView: View {
     let onMentionSearch: (String) async -> [NetworkProfile]
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var selectedImageData: Data?
+    /// The image's pinch scale and drag offset (canvas points), applied to the preview and the rendered story.
+    @State private var imageScale: CGFloat = 1
+    @State private var imageOffset: CGSize = .zero
+    @GestureState private var imageGestureScale: CGFloat = 1
+    @GestureState private var imageGestureOffset: CGSize = .zero
     @State private var canvasSize = CGSize(width: 390, height: 844)
     @State private var background = StoryComposerBackground.default
     @State private var captions: [StoryCaption] = []
@@ -84,11 +89,15 @@ struct StoryComposerView: View {
                         selectedImage
                             .resizable()
                             .scaledToFit()
+                            .scaleEffect(currentImageScale)
+                            .offset(currentImageOffset)
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 clearFocusedCaption()
                             }
+                            .gesture(imageGesture)
+                            .accessibilityLabel("Story image")
                     } else if !hasComposerElements {
                         emptyCanvas
                             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -276,6 +285,39 @@ struct StoryComposerView: View {
         return Image(uiImage: image)
     }
 
+    private var currentImageScale: CGFloat {
+        Self.clampedImageScale(imageScale * imageGestureScale)
+    }
+
+    private var currentImageOffset: CGSize {
+        CGSize(width: imageOffset.width + imageGestureOffset.width, height: imageOffset.height + imageGestureOffset.height)
+    }
+
+    private static func clampedImageScale(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, 0.2), 8)
+    }
+
+    /// Drag to move the image and pinch to resize it, together.
+    private var imageGesture: some Gesture {
+        SimultaneousGesture(
+            DragGesture()
+                .updating($imageGestureOffset) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    imageOffset.width += value.translation.width
+                    imageOffset.height += value.translation.height
+                },
+            MagnifyGesture()
+                .updating($imageGestureScale) { value, state, _ in
+                    state = value.magnification
+                }
+                .onEnded { value in
+                    imageScale = Self.clampedImageScale(imageScale * value.magnification)
+                },
+        )
+    }
+
     private var hasComposerElements: Bool {
         selectedImageData != nil || !captions.isEmpty || background != .default
     }
@@ -315,6 +357,8 @@ struct StoryComposerView: View {
         guard let selectedPhoto else { return }
         do {
             selectedImageData = try await selectedPhoto.loadTransferable(type: Data.self)
+            imageScale = 1
+            imageOffset = .zero
         } catch {
             selectionError = "Could not load the selected image."
         }
@@ -603,10 +647,15 @@ struct StoryComposerView: View {
                 context.fill(CGRect(origin: .zero, size: outputSize))
                 background.draw(in: CGRect(origin: .zero, size: outputSize))
 
-                image?.drawAspectFit(in: CGRect(origin: .zero, size: outputSize))
-
                 let xScale = outputSize.width / max(canvasSize.width, 1)
                 let yScale = outputSize.height / max(canvasSize.height, 1)
+
+                // Moved and resized as on screen, offsets mapped the way captions' are.
+                image?.drawAspectFit(
+                    in: CGRect(origin: .zero, size: outputSize),
+                    scale: imageScale,
+                    offset: CGSize(width: imageOffset.width * xScale, height: imageOffset.height * yScale),
+                )
                 let textScale = min(xScale, yScale)
                 let maxTextWidth = min(canvasSize.width - 88, 420) * xScale
 
@@ -674,12 +723,12 @@ struct StoryComposerView: View {
             return data as Data
         }
 
-        func drawAspectFit(in rect: CGRect) {
-            let scale = min(rect.width / size.width, rect.height / size.height)
+        func drawAspectFit(in rect: CGRect, scale userScale: CGFloat, offset: CGSize) {
+            let scale = min(rect.width / size.width, rect.height / size.height) * userScale
             let drawSize = CGSize(width: size.width * scale, height: size.height * scale)
             let drawRect = CGRect(
-                x: rect.midX - drawSize.width / 2,
-                y: rect.midY - drawSize.height / 2,
+                x: rect.midX + offset.width - drawSize.width / 2,
+                y: rect.midY + offset.height - drawSize.height / 2,
                 width: drawSize.width,
                 height: drawSize.height,
             )
