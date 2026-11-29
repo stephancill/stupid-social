@@ -117,9 +117,7 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
     public func fetch(_ request: ChatPageRequest) async throws -> ChatPage {
         switch request {
         case .newest:
-            let page = try await newestPage()
-            refreshLegacyMediaIfNeeded()
-            return page
+            return try await newestPage()
         case let .before(cursor):
             return try await earlierPage(before: cursor.value)
         case .after, .around:
@@ -166,6 +164,8 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
     /// the newest, which come back with their media. History requests only return messages before their anchor,
     /// and the phone ignores requests for single messages this device didn't fail to decrypt (observed
     /// 2026-11-22), so a newest one stays a label until a later message arrives, then is asked for once per anchor.
+    /// Only while the chat is open: the phone shows "Syncing with …" for every request, so loading chats ahead from
+    /// the Chats list must not ask.
     private func refreshLegacyMediaIfNeeded() {
         Task {
             let messages = await client.chatPage(chatJID).messages
@@ -199,6 +199,7 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
             }
         }
         ownUser = await client.ownUser
+        refreshLegacyMediaIfNeeded()
         // Online while the chat is open, as WhatsApp Web is while it has focus; typing arrives once subscribed.
         await client.setAvailable(true)
         await client.subscribePresence(chatJID)
