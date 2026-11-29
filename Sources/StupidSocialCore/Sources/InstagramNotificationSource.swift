@@ -9,6 +9,7 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
     private var storyTrayEntries: [StoryTrayEntry] = []
     private var storyTrayFetchedAt: Date?
     private var lastNotifications: (fetchedAt: Date, items: [NotificationItem])?
+    private var ownProfileFetchedAt: Date?
     /// Reels whose story page has loaded, kept while the tray lists the same newest media for them.
     private var loadedReels: [String: InstagramStoryReel] = [:]
     private var reelLoads: [String: Task<InstagramStoryReel, Error>] = [:]
@@ -28,34 +29,14 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
     }
 
     public func ownStoryActor() async -> NotificationActor? {
-        guard let account = metadataStore.instagramAccount else { return nil }
-        if account.avatarURL != nil, let username = account.username, !username.isEmpty {
-            return NotificationActor(
-                id: account.accountId,
-                network: .instagram,
-                username: account.username,
-                displayName: nil,
-                avatarURL: account.avatarURL,
-            )
-        }
-        do {
-            let profile = try await client.currentUserProfile()
-            return NotificationActor(
-                id: String(profile.pk),
-                network: .instagram,
-                username: profile.username,
-                displayName: profile.fullName,
-                avatarURL: profile.profilePicURL ?? account.avatarURL,
-            )
-        } catch {
-            return NotificationActor(
-                id: account.accountId,
-                network: .instagram,
-                username: account.username,
-                displayName: nil,
-                avatarURL: account.avatarURL,
-            )
-        }
+        guard let account = await refreshedAccount() else { return nil }
+        return NotificationActor(
+            id: account.accountId,
+            network: .instagram,
+            username: account.username,
+            displayName: nil,
+            avatarURL: account.avatarURL,
+        )
     }
 
     public func postPhotoStory(imageData: Data, width: Int, height: Int, mimeType: String, mentions: [InstagramStoryMentionPlacement], closeFriends: Bool) async throws {
@@ -70,7 +51,7 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
         if reason != .manual, let lastNotifications, Date().timeIntervalSince(lastNotifications.fetchedAt) < Self.automaticRefreshInterval {
             return lastNotifications.items
         }
-        let account = await currentAccountForNotificationTargets()
+        let account = await refreshedAccount()
         let categories = account?.enabledCategories ?? Set(InstagramNotificationCategory.allCases)
         let includeDirectMediaShares = account?.directMediaSharesEnabled ?? true
         let items = try await reportingStatus {
@@ -85,21 +66,33 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
         return items
     }
 
-    private func currentAccountForNotificationTargets() async -> InstagramAccountMetadata? {
+    /// The account with its username and avatar refreshed from the signed-in homepage, at most once per
+    /// `automaticRefreshInterval`, falling back to the saved ones when that fails. Avatar URLs are signed and expire
+    /// (`oe=`, about a month after they're issued), so a saved one stops loading: kept until the profile was missing,
+    /// the own story bubble showed its initial from 2026-11-02 on. The stories tray loads the same homepage, and
+    /// concurrent loads share one request.
+    private func refreshedAccount() async -> InstagramAccountMetadata? {
         guard let account = metadataStore.instagramAccount else { return nil }
-        guard account.avatarURL == nil || account.username?.isEmpty != false else { return account }
+        if let ownProfileFetchedAt, Date().timeIntervalSince(ownProfileFetchedAt) < Self.automaticRefreshInterval {
+            return account
+        }
         guard let profile = try? await client.currentUserProfile() else { return account }
+        ownProfileFetchedAt = Date()
 
         let updated = InstagramAccountMetadata(
             accountId: String(profile.pk),
             username: profile.username,
-            avatarURL: profile.profilePicURL,
+            avatarURL: profile.profilePicURL ?? account.avatarURL,
             status: .valid,
             enabledCategories: account.enabledCategories,
             storiesEnabled: account.storiesEnabled,
             directMediaSharesEnabled: account.directMediaSharesEnabled,
         )
-        metadataStore.instagramAccount = updated
+        if updated.accountId != account.accountId || updated.username != account.username
+            || updated.avatarURL != account.avatarURL || account.status != .valid
+        {
+            metadataStore.instagramAccount = updated
+        }
         return updated
     }
 

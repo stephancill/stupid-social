@@ -80,6 +80,26 @@ DEFAULT_VARIABLES = {
 }
 
 
+def profile_pic_freshness(url: str | None, *, user_agent: str) -> dict[str, Any] | None:
+    """When a signed CDN avatar URL expires and whether it still loads (a cookie-less CDN GET), without printing it."""
+    if not url:
+        return None
+    expiry = re.search(r"[?&]oe=([0-9A-Fa-f]+)", url)
+    status: int | str
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": user_agent}), timeout=20) as response:
+            status = response.status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    except Exception as error:  # noqa: BLE001
+        status = type(error).__name__
+    return {
+        "host": urllib.parse.urlparse(url).hostname,
+        "expires": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(expiry.group(1), 16))) if expiry else None,
+        "status": status,
+    }
+
+
 @dataclass
 class WebState:
     html: str
@@ -830,6 +850,8 @@ class InstagramWebClient:
             "logged_out": any(contains_logged_out(o) for o in objects),
             "viewer_found": viewer is not None,
             "viewer_matches_account": viewer is not None and str(viewer.get("pk") or viewer.get("id")) == str(self.credentials.get("dsUserId")),
+            # The app takes the signed-in account's avatar from here (ownStoryActor); CDN URLs are signed and expire (oe=).
+            "viewer_profile_pic": profile_pic_freshness((viewer or {}).get("profile_pic_url"), user_agent=self.user_agent),
             "tray_found": tray is not None,
             "tray_keys": sorted(tray.keys()) if tray else None,
             "tray_items": len(items),
