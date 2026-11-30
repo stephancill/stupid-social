@@ -66,6 +66,15 @@ extension SourceError: ChatNotConnectedError {
     }
 }
 
+/// Not connected to WhatsApp, such as while offline: the message wasn't written to the connection, so the chat keeps
+/// it waiting and sends it once connected. One the connection closed on after it was written (`connectionLost`) may
+/// have gone, so it isn't sent again.
+extension WhatsAppError: ChatOfflineError {
+    public var isOffline: Bool {
+        self == .notConnected
+    }
+}
+
 /// One server's chats, which a room's details list ("Show All Rooms") as the Chats list filtered to them: the
 /// server's name and which rows are on it.
 public struct ChatServerFilter {

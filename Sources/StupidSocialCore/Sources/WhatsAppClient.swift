@@ -31,6 +31,8 @@ public enum WhatsAppError: Error, Equatable {
     /// Another connection of this device took over.
     case replaced
     case connectFailure(Int)
+    /// The connection closed after a message was written to it, before WhatsApp acknowledged it: it may have gone.
+    case connectionLost
     case streamError(String)
     case iq(code: String, text: String)
     case timeout
@@ -164,6 +166,8 @@ public actor WhatsAppClient {
     private let store: WhatsAppStore
     private var socket: WhatsAppSocket?
     private var waiters: [String: CheckedContinuation<WhatsAppNode, Error>] = [:]
+    /// Ids of the user's messages written to the socket and waiting for WhatsApp's ack.
+    private var unacknowledgedMessages: Set<String> = []
     private let idPrefix = "\(UInt16.random(in: 0 ... .max)).\(UInt16.random(in: 0 ... .max))-"
     private var idCounter = 0
     private var onChanges: (@Sendable (WhatsAppChanges) -> Void)?
@@ -378,8 +382,8 @@ public actor WhatsAppClient {
     private func closed(_ closedSocket: WhatsAppSocket, error _: Error) {
         guard socket === closedSocket else { return }
         socket = nil
-        for waiter in waiters.values {
-            waiter.resume(throwing: WhatsAppError.notConnected)
+        for (id, waiter) in waiters {
+            waiter.resume(throwing: unacknowledgedMessages.contains(id) ? WhatsAppError.connectionLost : WhatsAppError.notConnected)
         }
         waiters.removeAll()
     }
@@ -2248,6 +2252,8 @@ public actor WhatsAppClient {
                 node["addressing_mode"] = "lid"
             }
         }
+        unacknowledgedMessages.insert(id)
+        defer { unacknowledgedMessages.remove(id) }
         let ack = try await request(node, id: id)
         if let error = ack.attr("error") {
             throw WhatsAppError.sendFailed(error)
