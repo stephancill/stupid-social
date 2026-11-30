@@ -646,6 +646,7 @@ private struct ChatControlMessage: Encodable {
             case let .file(url, filename, subtitle, _): Embed(type: "file", title: filename, text: subtitle, url: Self.webURL(url))
             case let .voice(_, duration, _): Embed(type: "voice", text: duration.map { Duration.seconds($0).formatted(.time(pattern: .minuteSecond)) })
             case let .sticker(sticker): Embed(type: "sticker", title: sticker.alt)
+            case let .activity(activity): Embed(type: "activity", title: activity.title, text: activity.detail, url: activity.link)
             }
         }
         reactions = (viewModel.reactions[message.id] ?? []).map { Reaction(emoji: $0.emoji, count: $0.count, includesYou: $0.includesYou) }
