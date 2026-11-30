@@ -324,6 +324,15 @@ public actor TelegramClient: ChatListProvider {
     private var observers: [UUID: @Sendable (TLObject) -> Void] = [:]
     private var reconnectObservers: [UUID: @Sendable () -> Void] = [:]
     private var hasOpenedSession = false
+    /// While the app is in the foreground (`connect()` until `pause()`), a home session that closes is replaced
+    /// at once, and observers catch up, as Telegram's apps reconnect and fetch the difference. Without it, a dropped
+    /// connection stayed down until the next call, and the Chats list stopped following Telegram meanwhile.
+    private var keepsSessionOpen = false
+    private var reopening: Task<Void, Never>?
+    /// When the home session last opened, and how many in a row closed within a minute of opening, so a connection
+    /// that keeps dropping is retried less and less often.
+    private var sessionOpenedAt: Date?
+    private var quickCloses = 0
     /// Sessions on other DCs, for downloading files stored there.
     private var fileSessions: [Int: MTProtoSession] = [:]
     private var openingFileSessions: [Int: Task<MTProtoSession, Error>] = [:]
@@ -407,6 +416,7 @@ public actor TelegramClient: ChatListProvider {
         defer { opening = nil }
         let session = try await task.value
         current = session
+        sessionOpenedAt = Date()
         hasOpenedSession = true
         if reconnecting {
             catchUp()
@@ -426,10 +436,50 @@ public actor TelegramClient: ChatListProvider {
     /// the background never heard of the messages sent meanwhile), so observers catch up as after a reconnect.
     public func connect() async {
         guard stored.account != nil else { return }
+        keepsSessionOpen = true
         let previous = current
-        guard let session = try? await session() else { return }
+        guard let session = try? await session() else {
+            scheduleReopen(attempt: 1)
+            return
+        }
         if let previous, session === previous {
             catchUp()
+        }
+    }
+
+    /// The app went to the background, where iOS suspends the socket: a session that closes there is reopened by
+    /// the next `connect()` or call instead.
+    public func pause() {
+        keepsSessionOpen = false
+        reopening?.cancel()
+        reopening = nil
+    }
+
+    private func sessionClosed(_ session: MTProtoSession) {
+        guard session === current else { return }
+        current = nil
+        let wasQuick = sessionOpenedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
+        quickCloses = wasQuick ? quickCloses + 1 : 0
+        scheduleReopen(attempt: quickCloses)
+    }
+
+    /// Opens a new home session after a short wait, backing off while it fails (offline).
+    private func scheduleReopen(attempt: Int) {
+        guard keepsSessionOpen, stored.account != nil, reopening == nil else { return }
+        let delays: [Double] = [0.5, 2, 5, 10, 30]
+        let delay = delays[min(attempt, delays.count - 1)]
+        reopening = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.reopen(attempt: attempt)
+        }
+    }
+
+    private func reopen(attempt: Int) async {
+        reopening = nil
+        guard keepsSessionOpen, stored.account != nil else { return }
+        if (try? await session()) == nil {
+            scheduleReopen(attempt: attempt + 1)
         }
     }
 
@@ -453,6 +503,9 @@ public actor TelegramClient: ChatListProvider {
             },
             onKeyChange: { [weak self] dc, key in
                 Task { await self?.store(key: key, dc: dc) }
+            },
+            onClose: { [weak self] session in
+                Task { await self?.sessionClosed(session) }
             },
         )
         let info = ProcessInfo.processInfo
@@ -735,6 +788,34 @@ public actor TelegramClient: ChatListProvider {
         }
     }
 
+    /// Calls `observer` with how far the user has read `peer`, when Telegram pushes it: read on another device, or
+    /// confirming a read mark from here. Telegram's apps apply the update's `max_id` as the read position.
+    public func addReadInboxObserver(peer: TelegramPeer, _ observer: @escaping @Sendable (Int32) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = { update in
+            if let maxId = Self.readInboxMaxId(in: update, peer: peer) {
+                observer(maxId)
+            }
+        }
+        return id
+    }
+
+    static func readInboxMaxId(in update: TLObject, peer: TelegramPeer) -> Int32? {
+        switch update.name {
+        case "updateShort":
+            update["update"]?.object.flatMap { readInboxMaxId(in: $0, peer: peer) }
+        case "updates", "updatesCombined":
+            update.objects("updates").compactMap { readInboxMaxId(in: $0, peer: peer) }.max()
+        case "updateReadHistoryInbox":
+            // One with `top_msg_id` reads a forum topic, not the chat.
+            update["top_msg_id"]?.int == nil && update["peer"]?.object.map(peerKey) == peer.key ? update["max_id"]?.int : nil
+        case "updateReadChannelInbox":
+            peer.kind == .channel && update["channel_id"]?.long == peer.id ? update["max_id"]?.int : nil
+        default:
+            nil
+        }
+    }
+
     /// Calls `observer` when Telegram pushes a change to the reactions on one of `peer`'s messages.
     public func addReactionObserver(peer: TelegramPeer, _ observer: @escaping @Sendable () -> Void) -> UUID {
         let id = UUID()
@@ -933,6 +1014,7 @@ public actor TelegramClient: ChatListProvider {
     }
 
     public func signOut() async {
+        pause()
         await unregisterPush()
         if stored.account != nil {
             _ = try? await invoke(TLObject("auth.logOut"))

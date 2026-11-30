@@ -158,6 +158,9 @@ final class AppContainer {
         apronLiveFeed.stop()
         for component in services.components {
             component.liveConnection?.stop()
+            if let telegram = component.telegramClient {
+                Task { await telegram.pause() }
+            }
         }
     }
 

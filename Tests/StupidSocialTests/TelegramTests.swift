@@ -488,6 +488,27 @@ final class TelegramTests: XCTestCase {
         XCTAssertFalse(TelegramClient.update(shortMessage, concerns: group))
     }
 
+    /// Read on another device, the chat's read position comes with the update; a forum topic's read isn't the chat's.
+    func testReadInboxUpdatesNameTheirChatsReadPosition() {
+        let group = TelegramPeer(kind: .channel, id: 2_009_589_709, accessHash: 1)
+        let dm = TelegramPeer(kind: .user, id: 185_733_531, accessHash: 2)
+        let dmRead = TLObject("updates", ["updates": .vector([.object(TLObject("updateReadHistoryInbox", [
+            "peer": .object(TLObject("peerUser", ["user_id": .long(185_733_531)])), "max_id": .int(41), "still_unread_count": .int(0),
+        ]))])])
+        let channelRead = TLObject("updateShort", ["update": .object(TLObject("updateReadChannelInbox", [
+            "channel_id": .long(2_009_589_709), "max_id": .int(92290), "still_unread_count": .int(0),
+        ]))])
+        let topicRead = TLObject("updateShort", ["update": .object(TLObject("updateReadHistoryInbox", [
+            "peer": .object(TLObject("peerUser", ["user_id": .long(185_733_531)])), "top_msg_id": .int(3), "max_id": .int(50),
+        ]))])
+
+        XCTAssertEqual(TelegramClient.readInboxMaxId(in: dmRead, peer: dm), 41)
+        XCTAssertNil(TelegramClient.readInboxMaxId(in: dmRead, peer: group))
+        XCTAssertEqual(TelegramClient.readInboxMaxId(in: channelRead, peer: group), 92290)
+        XCTAssertNil(TelegramClient.readInboxMaxId(in: channelRead, peer: dm))
+        XCTAssertNil(TelegramClient.readInboxMaxId(in: topicRead, peer: dm))
+    }
+
     func testDeletedMessageIdsComeFromTheirChat() {
         let group = TelegramPeer(kind: .channel, id: 2_009_589_709, accessHash: 1)
         let dm = TelegramPeer(kind: .user, id: 185_733_531, accessHash: 2)

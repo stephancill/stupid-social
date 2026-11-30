@@ -178,6 +178,9 @@ actor MTProtoSession {
     private let schema = TLSchema.shared
     private let onUpdate: @Sendable (TLObject) -> Void
     private let onKeyChange: @Sendable (Int, TelegramDCKey) -> Void
+    /// Told once when the session closes, however it does, so the client can open another rather than wait for
+    /// its next call: until then no updates arrive.
+    private let onClose: @Sendable (MTProtoSession) -> Void
 
     /// Connects to `dc`, creating an auth key there when there isn't one, and starts the session.
     static func open(
@@ -185,6 +188,7 @@ actor MTProtoSession {
         key existing: TelegramDCKey?,
         onUpdate: @escaping @Sendable (TLObject) -> Void,
         onKeyChange: @escaping @Sendable (Int, TelegramDCKey) -> Void,
+        onClose: @escaping @Sendable (MTProtoSession) -> Void = { _ in },
     ) async throws -> MTProtoSession {
         guard let address = addresses[dc] else { throw TelegramError.protocolViolation("unknown DC \(dc)") }
         let transport = TelegramTransport(host: address)
@@ -196,29 +200,38 @@ actor MTProtoSession {
             key = try await createAuthKey(transport: transport, dc: dc)
             onKeyChange(dc, key)
         }
-        let session = MTProtoSession(dc: dc, transport: transport, key: key, onUpdate: onUpdate, onKeyChange: onKeyChange)
+        let session = MTProtoSession(dc: dc, transport: transport, key: key, onUpdate: onUpdate, onKeyChange: onKeyChange, onClose: onClose)
         await session.start()
         return session
     }
 
-    private init(dc: Int, transport: TelegramTransport, key: TelegramDCKey, onUpdate: @escaping @Sendable (TLObject) -> Void, onKeyChange: @escaping @Sendable (Int, TelegramDCKey) -> Void) {
+    private init(dc: Int, transport: TelegramTransport, key: TelegramDCKey, onUpdate: @escaping @Sendable (TLObject) -> Void, onKeyChange: @escaping @Sendable (Int, TelegramDCKey) -> Void, onClose: @escaping @Sendable (MTProtoSession) -> Void) {
         self.dc = dc
         self.transport = transport
         self.key = key
         authKeyId = TelegramCrypto.sha1(key.authKey).suffix(8)
         self.onUpdate = onUpdate
         self.onKeyChange = onKeyChange
+        self.onClose = onClose
     }
 
     private func start() {
         receiveTask = Task { [weak self] in
             await self?.receiveLoop()
         }
+        // A socket that went silent (a network change, a NAT that dropped it) raises no error, so the session checks
+        // what it has heard every 15 s and closes once it has heard nothing past `quietLimit`, rather than only at the
+        // next call: with nothing calling, the Chats list stopped hearing updates and its unread counts went stale.
         pingTask = Task { [weak self] in
+            var ticks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(45))
+                try? await Task.sleep(for: .seconds(15))
                 guard !Task.isCancelled, let self else { return }
-                await ping()
+                ticks += 1
+                guard await isUsable() else { return }
+                if ticks % 3 == 0 {
+                    await ping()
+                }
             }
         }
     }
@@ -244,6 +257,7 @@ actor MTProtoSession {
         pingTask?.cancel()
         transport.close()
         failAll(TelegramError.connectionLost)
+        onClose(self)
     }
 
     // MARK: Calls
@@ -395,6 +409,7 @@ actor MTProtoSession {
                 pingTask?.cancel()
                 transport.close()
                 failAll(error is TelegramError ? error : TelegramError.connectionLost)
+                onClose(self)
                 return
             }
         }

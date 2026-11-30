@@ -59,6 +59,10 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     private var statusObserver: UUID?
     private var reactionObserver: UUID?
     private var readOutboxObserver: UUID?
+    private var readInboxObserver: UUID?
+    /// When the dialog (read positions) was last fetched, so a chat that opens on current stored messages, without
+    /// a fetch, still checks its read position.
+    private var dialogFetchedAt: Date?
     private var deleteObserver: UUID?
     private var typingObserver: UUID?
     private var reconnectObserver: UUID?
@@ -220,6 +224,7 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     }
 
     private func apply(_ dialog: TelegramDialogState) {
+        dialogFetchedAt = Date()
         info.title = dialog.title
         if dialog.readInboxMaxId > readInboxMaxId {
             readInboxMaxId = dialog.readInboxMaxId
@@ -245,6 +250,18 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
         readOutboxObserver = await client.addReadOutboxObserver(peer: peer) { [weak self] maxId in
             Task { @MainActor in self?.apply(readOutboxMaxId: maxId) }
         }
+        readInboxObserver = await client.addReadInboxObserver(peer: peer) { [weak self] maxId in
+            Task { @MainActor in self?.apply(readInboxMaxId: maxId) }
+        }
+        // Opened on stored messages without a fetch, the read position saved on the last visit may be behind: read
+        // on another device meanwhile, the chat counted those messages unread again and put its row back.
+        if dialogFetchedAt.map({ Date().timeIntervalSince($0) > 5 }) ?? true {
+            Task { [weak self, client, peer] in
+                guard let state = try? await client.dialogState(peer: peer) else { return }
+                self?.apply(readInboxMaxId: state.readInboxMaxId)
+                self?.apply(readOutboxMaxId: state.readOutboxMaxId)
+            }
+        }
         deleteObserver = await client.addDeleteObserver(peer: peer) { [weak self] ids in
             Task { @MainActor in try? self?.history?.delete(ids: ids.map(String.init)) }
         }
@@ -263,13 +280,14 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
 
     public func stopFollowing() {
         refreshTask?.cancel()
-        for id in [observer, statusObserver, reactionObserver, readOutboxObserver, deleteObserver, typingObserver, reconnectObserver].compactMap(\.self) {
+        for id in [observer, statusObserver, reactionObserver, readOutboxObserver, readInboxObserver, deleteObserver, typingObserver, reconnectObserver].compactMap(\.self) {
             Task { [client] in await client.removeUpdateObserver(id) }
         }
         observer = nil
         statusObserver = nil
         reactionObserver = nil
         readOutboxObserver = nil
+        readInboxObserver = nil
         deleteObserver = nil
         typingObserver = nil
         reconnectObserver = nil
@@ -607,6 +625,13 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
             guard let self, id > readInboxMaxId else { return }
             readInboxMaxId = id
         }
+    }
+
+    /// Telegram's read position only moves forward.
+    private func apply(readInboxMaxId maxId: Int32) {
+        guard maxId > readInboxMaxId else { return }
+        readInboxMaxId = maxId
+        onChange?()
     }
 
     private func apply(readOutboxMaxId maxId: Int32) {
