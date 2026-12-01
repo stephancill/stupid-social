@@ -99,7 +99,7 @@ public final class ApronPushService {
 
     /// The triggers to register with: the app's, of those the server lists for `webpush` (§4.9.2). A server that
     /// lists none (v10's without `wake`) gets the app's, and uses those it supports.
-    static func registrationTriggers(server: ApronPushInfo?) -> [String] {
+    nonisolated static func registrationTriggers(server: ApronPushInfo?) -> [String] {
         guard let supported = server?.webpushTriggers else { return ApronRoomNotifications.registrationTriggers }
         return ApronRoomNotifications.registrationTriggers.filter(supported.contains)
     }
