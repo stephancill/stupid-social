@@ -18,7 +18,7 @@ Examples:
   scripts/apron-web-client.py external-sign-in ws://localhost:8080/ws --action register --guest --token-file logs/apron-local/tokens/passkey
   scripts/apron-web-client.py email-signup ws://127.0.0.1:8090/ws --email alice@example.com --user-id alice --name Alice --token-file logs/apron-local/tokens/alice
   scripts/apron-web-client.py push-capture --port 8099   # local push endpoint that decrypts what it receives
-  scripts/apron-web-client.py push-register ws://127.0.0.1:8080/ws --endpoint http://127.0.0.1:8099/p --wake mentions
+  scripts/apron-web-client.py push-register ws://127.0.0.1:8080/ws --endpoint http://127.0.0.1:8099/p --triggers mentions
   scripts/apron-web-client.py room-set ws://127.0.0.1:8090/ws --room general --title General --description "About"
   scripts/apron-web-client.py mute ws://127.0.0.1:8080/ws --room general
   scripts/apron-web-client.py read-cursors ws://127.0.0.1:8090/ws --token-file logs/apron-local/tokens/bob --room general --read 1793116210787
@@ -966,16 +966,17 @@ def cmd_dm(session: Session, args: argparse.Namespace) -> None:
 
 
 def cmd_push_register(session: Session, args: argparse.Namespace) -> None:
-    """Registers --endpoint for push (§4.9.1) with the client keys in --keys-file; prints server.push first."""
+    """Registers --endpoint for push (§4.9.1) with the client keys in --keys-file; prints server.push first.
+    --v10 sends protocol v10's names (`keys`, `wake`) to check a server that keeps v10 clients working."""
     authenticate(session, args)
     print_json({"server.push": session.server.get("push")})
     keys = push_keys(Path(args.keys_file))
     params: dict[str, Any] = {
         "kind": args.kind, "url": args.endpoint, "push_id": keys["push_id"],
-        "keys": {"p256dh": keys["p256dh"], "auth": keys["auth"]},
+        "keys" if args.v10 else "subscription_keys": {"p256dh": keys["p256dh"], "auth": keys["auth"]},
     }
-    if args.wake is not None:
-        params["wake"] = args.wake
+    if args.triggers is not None:
+        params["wake" if args.v10 else "triggers"] = args.triggers
     print_json(session.request("push_register", params))
 
 
@@ -1188,8 +1189,9 @@ def main() -> None:
     add("dm", cmd_dm).add_argument("--user", required=True, help="user_id to message")
     register = add("push-register", cmd_push_register)
     register.add_argument("--endpoint", required=True)
-    register.add_argument("--kind", choices=["webpush", "relay"], default="webpush")
-    register.add_argument("--wake", nargs="*", help="wake scopes; omit for the server default, pass none for []")
+    register.add_argument("--kind", default="webpush", help="webpush; v11 servers refuse relay")
+    register.add_argument("--triggers", nargs="*", help="triggers (§4.9.2); omit for the server default, pass none for [] (invalid_params)")
+    register.add_argument("--v10", action="store_true", help="send v10's keys and wake")
     register.add_argument("--keys-file", default="logs/apron-push-keys.json")
     add("push-unregister", cmd_push_unregister).add_argument("--endpoint", required=True)
     mute = add("mute", cmd_mute)

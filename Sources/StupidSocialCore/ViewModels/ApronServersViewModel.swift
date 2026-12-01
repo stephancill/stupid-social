@@ -25,6 +25,9 @@ public final class ApronServersViewModel: ObservableObject {
                 MainActor.assumeIsolated { self?.reload() }
             }
         }
+        NotificationCenter.default.addObserver(forName: ApronPushService.stateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
     }
 
     public func server(for serverURL: URL) -> ApronServerMetadata? {
@@ -38,6 +41,12 @@ public final class ApronServersViewModel: ObservableObject {
     /// Whether this device gets push notifications from the server.
     public func isPushEnabled(_ server: ApronServerMetadata) -> Bool {
         service.push.isEnabled(serverURL: server.serverURL)
+    }
+
+    /// Why the server's pushes may not reach this device, such as a failing or paused registration (§4.9.1).
+    public func pushProblem(_ server: ApronServerMetadata) -> String? {
+        guard isPushEnabled(server) else { return nil }
+        return service.push.states[server.serverURL]?.message
     }
 
     public func setPushEnabled(_ enabled: Bool, for server: ApronServerMetadata) async {

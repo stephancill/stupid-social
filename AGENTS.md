@@ -100,7 +100,7 @@ Sources/
       AppMetrics.swift              # Every anonymous usage event and error sent to metrics.stupidtech.net
       MediaDownloads.swift          # The media viewer's saves: the original photo or MP4 (a Bluesky HLS video's uploaded blob) as a file
       BackgroundActivity.swift      # Keeps a refresh running when the app is backgrounded; cancels it when iOS's time runs out
-      ApronRoomNotifications.swift  # Per-room notification levels mapped to mute and wake scopes
+      ApronRoomNotifications.swift  # Per-room notification levels mapped to mute and push triggers
       TelegramPushService.swift     # Telegram APNs registration (token type 1) after sign-in, at launch, on token change
       TelegramLiveRows.swift        # Reloads Telegram's Chats rows after message updates, so changed chats load ahead
       WhatsAppLiveFeed.swift        # Foreground WhatsApp connection: login, reconnects, Chats list and open chat updates

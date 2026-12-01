@@ -12,7 +12,7 @@ public struct ApronServerInfo: Decodable, Equatable, Sendable {
     /// A label for each sign-in scheme, such as `{"external": "Acme SSO"}` (§3.2).
     public let labels: [String: String]?
     public let ext: ApronServerExt?
-    /// Push kinds and wake scopes; absent when the server doesn't push (§4.9).
+    /// Each push kind's configuration and triggers; absent when the server doesn't push (§4.9).
     public let push: ApronPushInfo?
     /// The server's display name, CommonMark description and icon (§3.1); they may change after sign-in.
     public let title: String?
@@ -46,13 +46,34 @@ public struct ApronServerInfo: Decodable, Equatable, Sendable {
 
 public struct ApronPushInfo: Decodable, Equatable, Sendable {
     public let webpush: WebPush?
-    public let wake: [String]?
-    /// The proposed per-room wake scopes, set with `status` `wake` and a `room_id` (see `ApronRoomNotifications`).
+    /// v10's one trigger list for every kind, which servers that keep v10 clients working still send; read only
+    /// when `webpush` lists no `triggers`, as a v10 server's doesn't.
+    let legacyWake: [String]?
+    /// The proposed per-room triggers, set with `status` `wake` and a `room_id` (see `ApronRoomNotifications`).
     public let roomWake: Bool?
 
     public struct WebPush: Decodable, Equatable, Sendable {
-        /// The server's VAPID public key, unpadded base64url (§4.9.2).
-        public let key: String
+        /// The server's VAPID public key, unpadded base64url (§4.9.3); v10 named it `key`.
+        public let vapidKey: String
+        /// The triggers the server supports for `webpush` (§4.9.2); `nil` from a v10 server.
+        public let triggers: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case vapidKey = "vapid_key"
+            case key
+            case triggers
+        }
+
+        public init(vapidKey: String, triggers: [String]?) {
+            self.vapidKey = vapidKey
+            self.triggers = triggers
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            vapidKey = try container.decodeIfPresent(String.self, forKey: .vapidKey) ?? container.decode(String.self, forKey: .key)
+            triggers = try? container.decodeIfPresent([String].self, forKey: .triggers)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -61,8 +82,28 @@ public struct ApronPushInfo: Decodable, Equatable, Sendable {
         case roomWake = "room_wake"
     }
 
-    public func wakes(_ scope: String) -> Bool {
-        wake?.contains(scope) ?? false
+    public init(webpush: WebPush?, roomWake: Bool? = nil) {
+        self.webpush = webpush
+        legacyWake = nil
+        self.roomWake = roomWake
+    }
+
+    /// Each kind is an object; an entry that isn't, or a kind that can't be read, is skipped rather than failing
+    /// the whole `server` frame (§4.9).
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        webpush = try? container.decodeIfPresent(WebPush.self, forKey: .webpush)
+        legacyWake = try? container.decodeIfPresent([String].self, forKey: .wake)
+        roomWake = try? container.decodeIfPresent(Bool.self, forKey: .roomWake)
+    }
+
+    /// The triggers the server supports for `webpush`, or `nil` when it doesn't say.
+    public var webpushTriggers: [String]? {
+        webpush?.triggers ?? legacyWake
+    }
+
+    public func supportsTrigger(_ trigger: String) -> Bool {
+        webpushTriggers?.contains(trigger) ?? false
     }
 }
 
@@ -817,12 +858,14 @@ struct ApronActivityParams: Encodable {
 
 struct ApronEmptyResult: Decodable {}
 
+/// `push_register` for `webpush` (§4.9.1, §4.9.3). A server before v11 takes v10's names, `keys` and `wake`.
 struct ApronPushRegisterParams: Encodable {
     let kind = "webpush"
     let url: String
     let pushId: String
-    let keys: Keys
-    let wake: [String]
+    let subscriptionKeys: Keys
+    let triggers: [String]
+    var usesV10Names = false
 
     struct Keys: Encodable {
         let p256dh: String
@@ -833,8 +876,33 @@ struct ApronPushRegisterParams: Encodable {
         case kind
         case url
         case pushId = "push_id"
+        case subscriptionKeys = "subscription_keys"
         case keys
+        case triggers
         case wake
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(url, forKey: .url)
+        try container.encode(pushId, forKey: .pushId)
+        try container.encode(subscriptionKeys, forKey: usesV10Names ? .keys : .subscriptionKeys)
+        try container.encode(triggers, forKey: usesV10Names ? .wake : .triggers)
+    }
+}
+
+/// A `push_register` result: how deliveries to the registration go (§4.9.1). A v10 server answers `{}`.
+public struct ApronPushRegisterResult: Decodable, Equatable, Sendable {
+    /// `on`, `failing`, `paused`, or for a webhook `verifying`.
+    public let state: String?
+    /// Why the latest verification or delivery failed, for programs, such as
+    /// `delivery: HTTP 429 from the push service`.
+    public let reason: String?
+
+    public init(state: String?, reason: String? = nil) {
+        self.state = state
+        self.reason = reason
     }
 }
 

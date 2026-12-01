@@ -149,7 +149,7 @@ final class ApronPushTests: XCTestCase {
             isPrivate: isPrivate,
             isMuted: isMuted,
             roomWake: roomWake,
-            serverWake: ["mentions", "replies", "private"],
+            serverTriggers: ["mentions", "replies", "private"],
             supportsRoomWake: roomWakeSupported,
             supportsMute: true,
         )
@@ -201,12 +201,69 @@ final class ApronPushTests: XCTestCase {
         XCTAssertNil(connection.roomWakes["general"])
     }
 
+    /// v11 lists triggers in each kind, and the push key is `vapid_key` (tests/fixtures/push.json, §4.9).
     func testDecodesServerPush() throws {
-        let json = #"{"apron":9,"auth":["token"],"push":{"webpush":{"key":"BF-z"},"wake":["mentions","replies","private"]}}"#
+        let json = #"{"apron":11,"auth":["token"],"push":{"webpush":{"vapid_key":"BNcR","triggers":["mentions","replies","private"]},"webhook":{"signature_keys":["whpk_x"],"triggers":["mentions","records"],"modes":["full","thin"]}}}"#
         let info = try JSONDecoder().decode(ApronServerInfo.self, from: Data(json.utf8))
-        XCTAssertEqual(info.push?.webpush?.key, "BF-z")
-        XCTAssertTrue(info.push?.wakes("private") == true)
+        XCTAssertEqual(info.push?.webpush?.vapidKey, "BNcR")
+        XCTAssertEqual(info.push?.webpushTriggers, ["mentions", "replies", "private"])
+        XCTAssertTrue(info.push?.supportsTrigger("private") == true)
+        XCTAssertFalse(info.push?.supportsTrigger("records") == true, "webhook's triggers are its own")
         XCTAssertNil(info.push?.roomWake)
+    }
+
+    /// A server that keeps v10 clients working also sends v10's fields; a v10 server sends only them.
+    func testDecodesV10ServerPush() throws {
+        let compat = #"{"apron":11,"auth":["token"],"push":{"webpush":{"vapid_key":"BNcR","key":"BNcR","triggers":["mentions"]},"wake":["mentions","replies","private"]}}"#
+        let both = try JSONDecoder().decode(ApronServerInfo.self, from: Data(compat.utf8))
+        XCTAssertEqual(both.push?.webpushTriggers, ["mentions"], "the kind's own triggers win over v10's wake")
+        let old = #"{"apron":10,"auth":["token"],"push":{"webpush":{"key":"BF-z"},"wake":["mentions","replies","private"]}}"#
+        let info = try JSONDecoder().decode(ApronServerInfo.self, from: Data(old.utf8))
+        XCTAssertEqual(info.push?.webpush?.vapidKey, "BF-z")
+        XCTAssertTrue(info.push?.supportsTrigger("private") == true)
+    }
+
+    /// An entry of `server.push` that isn't a kind object, or a kind the app can't read, doesn't fail the frame.
+    func testSkipsUnreadablePushEntries() throws {
+        let json = #"{"apron":11,"auth":["token"],"push":{"webpush":{"triggers":["mentions"]},"wake":true,"ext:x":3}}"#
+        let info = try JSONDecoder().decode(ApronServerInfo.self, from: Data(json.utf8))
+        XCTAssertNotNil(info.push)
+        XCTAssertNil(info.push?.webpush)
+    }
+
+    /// Only the triggers the server supports are sent, since a list with none it supports is refused (§4.9.2).
+    func testRegistersOnlySupportedTriggers() {
+        let push = { (triggers: [String]?) in ApronPushInfo(webpush: .init(vapidKey: "k", triggers: triggers)) }
+        XCTAssertEqual(ApronPushService.registrationTriggers(server: push(["mentions", "replies", "private", "joined"])), ["mentions", "replies", "private"])
+        XCTAssertEqual(ApronPushService.registrationTriggers(server: push(["private", "joined"])), ["private"])
+        XCTAssertEqual(ApronPushService.registrationTriggers(server: push(["joined", "records"])), [])
+        XCTAssertEqual(ApronPushService.registrationTriggers(server: push(nil)), ["mentions", "replies", "private"])
+    }
+
+    func testRegisterParamsUseV11Names() throws {
+        let params = ApronPushRegisterParams(url: "https://push.example/s/abc", pushId: "t65S5XBst9bSDpjJ", subscriptionKeys: .init(p256dh: "BOr", auth: "Hn3"), triggers: ["mentions", "private"])
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(params)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["kind", "url", "push_id", "subscription_keys", "triggers"])
+        XCTAssertEqual(object["kind"] as? String, "webpush")
+        XCTAssertEqual(object["subscription_keys"] as? [String: String], ["p256dh": "BOr", "auth": "Hn3"])
+        XCTAssertEqual(object["triggers"] as? [String], ["mentions", "private"])
+
+        var old = params
+        old.usesV10Names = true
+        let v10 = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
+        XCTAssertEqual(Set(v10.keys), ["kind", "url", "push_id", "keys", "wake"])
+    }
+
+    func testRegisterResultState() throws {
+        let decode = { (json: String) in try JSONDecoder().decode(ApronPushRegisterResult.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try ApronPushState(decode(#"{"state":"on"}"#)), .on)
+        XCTAssertEqual(try ApronPushState(decode("{}")), .on, "a v10 server answers {}")
+        let failing = try ApronPushState(decode(#"{"state":"failing","reason":"delivery: HTTP 429 from the push service"}"#))
+        XCTAssertEqual(failing, .failing(reason: "delivery: HTTP 429 from the push service"))
+        XCTAssertEqual(failing.message, "Notifications from this server are failing, so some may not arrive. The push service is limiting how often it delivers.")
+        XCTAssertEqual(try ApronPushState(decode(#"{"state":"paused"}"#)).message, "The server paused notifications to this device.")
+        XCTAssertNil(ApronPushState.on.message)
+        XCTAssertNotNil(ApronPushState.noTriggers.message)
     }
 
     func testDecodesServerMetadata() throws {

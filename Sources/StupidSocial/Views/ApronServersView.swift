@@ -150,6 +150,11 @@ struct ApronServerDetailView: View {
                     get: { viewModel.isPushEnabled(server) },
                     set: { enabled in Task { await viewModel.setPushEnabled(enabled, for: server) } },
                 ))
+                if let problem = viewModel.pushProblem(server) {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             } footer: {
                 Text("Mentions, replies and private rooms notify this device when the server supports push and you're signed in with a token. Choose what each room notifies about from its member list.")
             }

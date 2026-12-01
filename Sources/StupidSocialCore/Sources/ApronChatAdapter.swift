@@ -495,7 +495,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
             isPrivate: isPrivateRoom,
             isMuted: session.connection.mutedRooms.contains(roomId),
             roomWake: session.connection.roomWakes[roomId],
-            serverWake: push.wake ?? [],
+            serverTriggers: push.webpushTriggers ?? [],
             supportsRoomWake: push.roomWake == true,
             supportsMute: session.server.has("status"),
         )

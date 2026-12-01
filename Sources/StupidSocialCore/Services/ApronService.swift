@@ -522,14 +522,16 @@ public extension ApronConnection {
     }
 
     /// Registers a Web Push endpoint for this account (§4.9.1); registering the same `url` again renews it.
-    func registerPush(endpoint: URL, pushId: String, p256dh: Data, auth: Data, wake: [String]) async throws {
+    /// `triggers` must hold at least one the server supports, or the server refuses it (§4.9.2).
+    func registerPush(endpoint: URL, pushId: String, p256dh: Data, auth: Data, triggers: [String], usesV10Names: Bool = false) async throws -> ApronPushRegisterResult {
         let params = ApronPushRegisterParams(
             url: endpoint.absoluteString,
             pushId: pushId,
-            keys: .init(p256dh: p256dh.base64URLEncodedString, auth: auth.base64URLEncodedString),
-            wake: wake,
+            subscriptionKeys: .init(p256dh: p256dh.base64URLEncodedString, auth: auth.base64URLEncodedString),
+            triggers: triggers,
+            usesV10Names: usesV10Names,
         )
-        _ = try await request("push_register", params: params, as: ApronEmptyResult.self)
+        return try await request("push_register", params: params, as: ApronPushRegisterResult.self)
     }
 
     func unregisterPush(endpoint: URL) async throws {

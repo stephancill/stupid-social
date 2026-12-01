@@ -23,6 +23,16 @@ public final class ApronPushService {
     /// The last registration started per server. Each waits for the one before, so two at once (a new connection
     /// and a device token arriving) can't both fetch a relay URL and leave the server pushing to both.
     private var registrationTasks: [URL: Task<Void, Never>] = [:]
+    /// How each server's registration went on this connection, for Settings.
+    public private(set) var states: [URL: ApronPushState] = [:] {
+        didSet {
+            guard states != oldValue else { return }
+            NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: nil)
+        }
+    }
+
+    /// Posted when a server's `states` entry changes.
+    public static let stateDidChangeNotification = Notification.Name("ApronPushService.stateDidChange")
 
     public init(store: ApronPushStore = ApronPushStore(), defaults: UserDefaults = .standard, urlSession: URLSession = .shared) {
         self.store = store
@@ -87,8 +97,18 @@ public final class ApronPushService {
         await registration.value
     }
 
+    /// The triggers to register with: the app's, of those the server lists for `webpush` (§4.9.2). A server that
+    /// lists none (v10's without `wake`) gets the app's, and uses those it supports.
+    static func registrationTriggers(server: ApronPushInfo?) -> [String] {
+        guard let supported = server?.webpushTriggers else { return ApronRoomNotifications.registrationTriggers }
+        return ApronRoomNotifications.registrationTriggers.filter(supported.contains)
+    }
+
     private func performRegistration(session: ApronSession) async {
-        guard isEnabled(serverURL: session.serverURL), let vapidKey = session.server.push?.webpush?.key else { return }
+        guard isEnabled(serverURL: session.serverURL), let vapidKey = session.server.push?.webpush?.vapidKey else {
+            states[session.serverURL] = nil
+            return
+        }
         guard await isAuthorized() else { return }
         guard let deviceToken else {
             // The token arrives through the app delegate; registration continues then.
@@ -97,6 +117,16 @@ public final class ApronPushService {
         var registrations = store.load()
         var registration = registrations.values.first { $0.serverURL == session.serverURL && $0.userId == session.you.userId }
             ?? ApronPushRegistration(pushId: Self.newPushId(), serverURL: session.serverURL, userId: session.you.userId, keys: .generate())
+        let triggers = Self.registrationTriggers(server: session.server.push)
+        guard !triggers.isEmpty else {
+            // Registering with none the server supports is refused (§4.9.2), and the old registration would keep
+            // pushing for what the user didn't choose.
+            if let endpoint = registration.endpoint {
+                try? await session.connection.unregisterPush(endpoint: endpoint)
+            }
+            states[session.serverURL] = .noTriggers
+            return
+        }
         do {
             let previousEndpoint = registration.endpoint
             if registration.endpoint == nil || registration.endpointDeviceToken != deviceToken || registration.endpointVapidKey != vapidKey {
@@ -109,19 +139,22 @@ public final class ApronPushService {
             if session.server.has("rooms") {
                 try await applyRoomTitles(to: &registration, rooms: session.connection.joinedRooms(), you: session.you.userId)
             }
-            try await session.connection.registerPush(
+            let result = try await session.connection.registerPush(
                 endpoint: endpoint,
                 pushId: registration.pushId,
                 p256dh: registration.keys.publicKey,
                 auth: registration.keys.auth,
-                wake: ApronRoomNotifications.registrationWake,
+                triggers: triggers,
+                usesV10Names: session.server.apron < 11,
             )
+            states[session.serverURL] = ApronPushState(result)
             if let previousEndpoint, previousEndpoint != endpoint {
                 try? await session.connection.unregisterPush(endpoint: previousEndpoint)
             }
             registrations[registration.pushId] = registration
             try store.save(registrations)
         } catch {
+            states[session.serverURL] = .registrationFailed
             logger.info("Apron push registration failed for \(session.serverURL.host() ?? "server", privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -129,6 +162,7 @@ public final class ApronPushService {
     /// Unregisters this device from the server on the connection and forgets its keys (§4.9.1).
     func unregister(serverURL: URL, connection: ApronConnection?) async {
         var registrations = store.load()
+        states[serverURL] = nil
         let removed = registrations.values.filter { $0.serverURL == serverURL }
         guard !removed.isEmpty else { return }
         for registration in removed {
@@ -217,5 +251,58 @@ public final class ApronPushService {
 
     private struct RelayEndpoint: Decodable {
         let endpoint: URL
+    }
+}
+
+/// How a server's push registration for this device is going (§4.9.1), as Settings shows it.
+public enum ApronPushState: Equatable, Sendable {
+    case on
+    /// The server stopped retrying a delivery that failed; pushes may not arrive.
+    case failing(reason: String?)
+    /// The server stopped deliveries; pushes don't arrive.
+    case paused(reason: String?)
+    /// The server supports none of the triggers the app registers, so nothing alerts.
+    case noTriggers
+    /// `push_register` failed, or the relay refused the device.
+    case registrationFailed
+
+    /// `on` for a v10 server's `{}` and a state the app doesn't know.
+    init(_ result: ApronPushRegisterResult) {
+        switch result.state {
+        case "failing": self = .failing(reason: result.reason)
+        case "paused": self = .paused(reason: result.reason)
+        default: self = .on
+        }
+    }
+
+    /// What Settings says, or `nil` while pushes arrive.
+    public var message: String? {
+        switch self {
+        case .on:
+            nil
+        case let .failing(reason):
+            ["Notifications from this server are failing, so some may not arrive.", Self.explain(reason)].compactMap(\.self).joined(separator: " ")
+        case let .paused(reason):
+            ["The server paused notifications to this device.", Self.explain(reason)].compactMap(\.self).joined(separator: " ")
+        case .noTriggers:
+            "This server can't notify about mentions, replies or private rooms, so nothing notifies this device."
+        case .registrationFailed:
+            "This device couldn't register for notifications. It tries again on the next connection."
+        }
+    }
+
+    /// `reason` is for programs, such as `delivery: HTTP 429 from the push service` (§4.9.1); this words the
+    /// common ones for the user, and leaves out the rest.
+    static func explain(_ reason: String?) -> String? {
+        guard let reason = reason?.lowercased() else { return nil }
+        let isDelivery = reason.hasPrefix("delivery")
+        let status = reason.firstMatch(of: /http (\d{3})/).flatMap { Int($0.1) }
+        switch status {
+        case 429: return "The push service is limiting how often it delivers."
+        case 404, 410: return "The push service no longer knows this device; reopening the app registers it again."
+        case let .some(code) where code >= 500: return "The push service had an error."
+        case .some: return "The push service refused the latest notification."
+        case nil: return isDelivery ? "The latest notification couldn't be delivered." : nil
+        }
     }
 }
