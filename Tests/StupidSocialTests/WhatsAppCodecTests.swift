@@ -327,7 +327,7 @@ final class WhatsAppCodecTests: XCTestCase {
             .init(title: "Call us", action: .call("+27 11 000 0000")),
             .init(title: "Stop", action: .reply),
         ])
-        XCTAssertEqual(WhatsAppClient.text(of: P.Message(data: Data(hex: Vectors.messageTemplate))), "Your documents are available.\n\nFooter")
+        XCTAssertEqual(try WhatsAppClient.text(of: P.Message(data: Data(hex: Vectors.messageTemplate))), "Your documents are available.\n\nFooter")
 
         let interactive = try XCTUnwrap(P.Message(data: Data(hex: Vectors.messageInteractive)).business)
         XCTAssertEqual(interactive.text, "Welcome\n\nBody text\n\nFooter")
