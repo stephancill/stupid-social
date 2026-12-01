@@ -94,7 +94,8 @@ struct StoryViewersSheet: View {
                 totalCount = page.totalCount ?? totalCount
                 hasLoaded = true
             } catch {
-                errorMessage = "Check your connection and try again."
+                // The actual reason (session expired, rate limited, an unreadable response), not only "connection".
+                errorMessage = (error as? URLError) != nil ? "Check your connection and try again." : error.localizedDescription
                 // Without a cursor, the "Try Again" button retries the first page.
                 if !hasLoaded { nextMaxID = nil }
             }

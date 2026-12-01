@@ -239,18 +239,38 @@ struct InstagramStoryViewersResponse: Decodable {
 
         enum CodingKeys: String, CodingKey {
             case pk
+            case pkID = "pk_id"
+            case id
             case username
             case fullName = "full_name"
             case profilePicURL = "profile_pic_url"
         }
 
+        /// The web client reads a viewer's id as `String(user.id ?? user.pk)` (polarisGetUserFromUserDict), so
+        /// `pk` can come as a number or a string, or be missing next to `id`.
         init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            pk = try container.decodeIfPresent(String.self, forKey: .pk)
-                ?? String(container.decode(UInt64.self, forKey: .pk))
+            func identifier(_ key: CodingKeys) -> String? {
+                if let string = try? container.decodeIfPresent(String.self, forKey: key), !string.isEmpty { return string }
+                return (try? container.decodeIfPresent(UInt64.self, forKey: key)).flatMap { $0.map(String.init) }
+            }
+            guard let pk = identifier(.pk) ?? identifier(.pkID) ?? identifier(.id) else {
+                throw DecodingError.keyNotFound(CodingKeys.pk, .init(codingPath: container.codingPath, debugDescription: "A viewer without pk or id."))
+            }
+            self.pk = pk
             username = try container.decode(String.self, forKey: .username)
-            fullName = try container.decodeIfPresent(String.self, forKey: .fullName)
-            profilePicURL = try container.decodeIfPresent(String.self, forKey: .profilePicURL)
+            fullName = try? container.decodeIfPresent(String.self, forKey: .fullName)
+            profilePicURL = try? container.decodeIfPresent(String.self, forKey: .profilePicURL)
+        }
+    }
+
+    /// One viewer that cannot be read is left out, as the web client skips a viewer without a `pk`,
+    /// rather than failing the whole page.
+    private struct LossyViewer: Decodable {
+        let viewer: Viewer?
+
+        init(from decoder: any Decoder) throws {
+            viewer = try? Viewer(from: decoder)
         }
     }
 
@@ -262,11 +282,11 @@ struct InstagramStoryViewersResponse: Decodable {
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        viewers = try container.decodeIfPresent([Viewer].self, forKey: .viewers)
+        viewers = try container.decodeIfPresent([LossyViewer].self, forKey: .viewers)?.compactMap(\.viewer)
         // A string cursor or a number, depending on the list.
         nextMaxID = (try? container.decodeIfPresent(String.self, forKey: .nextMaxID))
             ?? (try? container.decodeIfPresent(Int.self, forKey: .nextMaxID)).map { $0.map(String.init) } ?? nil
-        totalViewerCount = try container.decodeIfPresent(Int.self, forKey: .totalViewerCount)
+        totalViewerCount = try? container.decodeIfPresent(Int.self, forKey: .totalViewerCount)
     }
 }
 
