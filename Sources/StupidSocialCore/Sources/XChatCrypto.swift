@@ -6,8 +6,8 @@ import Security
 /// `scripts/xchat-client.py`:
 /// - Each account has a P-256 identity key (ECDH) and signing key (ECDSA), recovered from Juicebox with the PIN.
 /// - Each conversation key (32 bytes, versioned) is wrapped to every participant's identity key with ECIES.
-/// - Message contents (encryption version 0) are a libsodium secretbox (XSalsa20-Poly1305) under the
-///   conversation key, stored as nonce || MAC || ciphertext.
+/// - Message contents are a libsodium secretbox (XSalsa20-Poly1305), stored as nonce || MAC || ciphertext: under
+///   the conversation key for contents version 0, under `messageKey` for version 1.
 /// - Every event is signed over a comma-joined payload, and messages carry a franking tag for abuse reports.
 enum XChatCrypto {
     enum CryptoError: LocalizedError {
@@ -48,6 +48,17 @@ enum XChatCrypto {
     static func seal(_ plaintext: Data, key: Data, nonce: Data? = nil) throws -> Data {
         let nonce = try nonce ?? randomBytes(24)
         return try nonce + SecretBox.seal(plaintext, nonce: nonce, key: key)
+    }
+
+    /// Contents version 1's per-message key: HKDF-SHA256 of the conversation key with salt "xchat-message-key" and
+    /// info "<sender id>:<message id>" (dm-core).
+    static func messageKey(conversationKey: Data, senderId: String, messageId: String) -> Data {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: conversationKey),
+            salt: Data("xchat-message-key".utf8),
+            info: Data("\(senderId):\(messageId)".utf8),
+            outputByteCount: 32,
+        ).withUnsafeBytes { Data($0) }
     }
 
     static func open(_ sealed: Data, key: Data) throws -> Data {

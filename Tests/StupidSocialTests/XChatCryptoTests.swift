@@ -52,6 +52,14 @@ final class XChatCryptoTests: XCTestCase {
         XCTAssertEqual(unwrapped, Data(hex: "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7"))
     }
 
+    /// Contents version 1's key, against `scripts/xchat-client.py`'s `hkdf_sha256`.
+    func testMessageKey() {
+        XCTAssertEqual(
+            XChatCrypto.messageKey(conversationKey: key, senderId: "1234", messageId: "abcd-ef"),
+            Data(hex: "87e1434b8782fd0475f469a9653411203119a23d0b66ebd5c5bf9e5f42053a12"),
+        )
+    }
+
     func testFrankingTag() {
         let tag = XChatCrypto.frankingTag(
             plaintext: Data(hex: "0c00010c00010b0001000000026869000000"),

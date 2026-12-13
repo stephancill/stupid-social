@@ -566,9 +566,17 @@ public actor XChatClient: ChatListProvider {
         guard let key = conversationKeys[event.conversationId]?[version] else {
             throw SourceError.serviceError("Missing the key for an encrypted X message.")
         }
-        // Version 1 derives a key per message; no account seen so far sends it, so it fails loudly instead.
-        guard (create.int(112) ?? 0) == 0 else { throw SourceError.unsupported }
-        return try XChatCrypto.open(contents, key: key)
+        // Field 112 is the contents version: 0 (or absent) seals under the conversation key, 1 under a key per message.
+        switch create.int(112) ?? 0 {
+        case 0:
+            return try XChatCrypto.open(contents, key: key)
+        case 1:
+            guard let messageId = event.messageId else { throw SourceError.invalidResponse }
+            let messageKey = XChatCrypto.messageKey(conversationKey: key, senderId: event.senderId, messageId: messageId)
+            return try XChatCrypto.open(contents, key: messageKey)
+        default:
+            throw SourceError.unsupported
+        }
     }
 
     /// The name doesn't say which key sealed it, so each of the conversation's keys is tried, newest first.

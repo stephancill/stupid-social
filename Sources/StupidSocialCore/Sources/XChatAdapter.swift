@@ -28,6 +28,8 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
     /// The events last rendered by sequence id, with what their messages decrypted to (nil when they didn't).
     private var events: [String: XChatEvent] = [:]
     private var entries: [String: XChatEntry?] = [:]
+    /// Stored messages that didn't decrypt and were tried again since the chat opened, so each is retried once.
+    private var retriedUndecrypted: Set<String> = []
     private var people: [String: ChatUser] = [:]
     /// Sequence id → the text of its latest edit.
     private var editedTexts: [String: String] = [:]
@@ -163,6 +165,29 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
             ))
         }
         return records
+    }
+
+    /// Stored messages that didn't decrypt, such as ones from before a key arrived or a newer contents version was
+    /// supported, are decrypted again and written back in place.
+    private func retryUndecrypted() {
+        let undecrypted = entries.filter { $0.value == nil && !retriedUndecrypted.contains($0.key) }.compactMap { events[$0.key] }
+        guard !undecrypted.isEmpty else { return }
+        retriedUndecrypted.formUnion(undecrypted.map(\.sequenceId))
+        Task { [weak self] in
+            guard let self else { return }
+            var decrypted: [XChatEvent] = []
+            for event in undecrypted {
+                // Until the conversation's keys load, the next render tries again.
+                if let version = event.messageCreate?.string(101), await !client.hasKey(conversationId: conversationId, version: version) {
+                    retriedUndecrypted.remove(event.sequenceId)
+                } else if await (try? client.plaintext(of: event)) != nil {
+                    decrypted.append(event)
+                }
+            }
+            if !decrypted.isEmpty {
+                await write(decrypted)
+            }
+        }
     }
 
     private func write(_ events: [XChatEvent]) async {
@@ -362,6 +387,7 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
                 entries[event.sequenceId] = .some(stored.plaintext.flatMap { try? XChatEntry(plaintext: $0) })
             }
         }
+        retryUndecrypted()
         let sorted = events.values.sorted { $0.sequence < $1.sequence }
         var edits: [String: String] = [:]
         var deleted: Set<String> = []

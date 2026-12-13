@@ -815,6 +815,17 @@ def open_message(conversation_key: bytes, info: str, contents: bytes) -> bytes:
     return nacl.secret.SecretBox(message_key).decrypt(contents[24:], contents[:24])
 
 
+def open_contents(conversation_key: bytes, event: dict[int, Any], create: dict[int, Any]) -> bytes:
+    """A create event's contents: version 0 (field 112 absent) under the conversation key; version 1 under
+    HKDF(conversation key, "xchat-message-key", "<sender id>:<message id>") (dm-core's message key)."""
+    version = create.get(112) or 0
+    if version == 0:
+        return open_sealed(conversation_key, create[100])
+    if version == 1:
+        return open_message(conversation_key, f"{text(event.get(3))}:{text(event.get(2))}", create[100])
+    raise ValueError(f"Unsupported contents version {version}")
+
+
 def b64_unpadded(data: bytes) -> str:
     return base64.b64encode(data).decode().rstrip("=")
 
@@ -893,7 +904,9 @@ def summarize_events(events: list[dict[int, Any]], keys_by_version: dict[str, by
             if not plain and key is None:
                 row["decrypt"] = "missing conversation key"
             else:
-                contents = thrift(create[100] if plain else open_sealed(key, create[100])).get(1, {})
+                if create.get(112):
+                    row["contents_version"] = create[112]
+                contents = thrift(create[100] if plain else open_contents(key, event, create)).get(1, {})
                 row["entry"] = sorted(contents)
                 message = contents.get(1)
                 if message and show_text:
