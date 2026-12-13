@@ -1,5 +1,12 @@
 import Foundation
 
+/// `instagramHomepageViewer` on the concurrent pool: it scans the whole homepage, which hung the main actor for
+/// about 0.6 s on an iPhone 15 Pro each time the account's profile was refreshed.
+@concurrent
+func instagramHomepageViewerConcurrently(html: String, accountID: String) async throws -> InstagramDirectViewer {
+    try instagramHomepageViewer(html: html, accountID: accountID)
+}
+
 func instagramHomepageViewer(html: String, accountID: String) throws -> InstagramDirectViewer {
     let objects = instagramPageObjects(html: html)
     /// A suspended or checkpointed session gets the UFAC page (`/accounts/suspended/`) or the auth platform's

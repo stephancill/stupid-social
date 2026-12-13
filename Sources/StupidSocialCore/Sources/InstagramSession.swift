@@ -137,7 +137,7 @@ extension InstagramClient {
 
     func homepageViewer(credentials: InstagramCredentials) async throws -> InstagramDirectViewer {
         let state = try await homepageState(credentials: credentials)
-        return try instagramHomepageViewer(html: state.html, accountID: credentials.dsUserId)
+        return try await instagramHomepageViewerConcurrently(html: state.html, accountID: credentials.dsUserId)
     }
 
     @discardableResult

@@ -17,7 +17,7 @@ extension InstagramClient {
         }
         if !knowsQuery(operation) || (!posts && profileID == nil) {
             let pageUsername: String = if let username { username }
-            else { try instagramHomepageViewer(html: state.html, accountID: credentials.dsUserId).username }
+            else { try await instagramHomepageViewerConcurrently(html: state.html, accountID: credentials.dsUserId).username }
             let html = try await webTextRequest(credentials: credentials, method: "GET", url: URL(string: Self.baseURL + "/\(pageUsername.urlPathEncoded)/")!, headers: basePageHeaders(credentials: credentials))
             if profileID == nil, !posts {
                 profileID = instagramProfileRouteID(html: html)
