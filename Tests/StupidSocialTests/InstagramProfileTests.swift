@@ -12,15 +12,25 @@ final class InstagramProfileTests: XCTestCase {
         let providers = instagramRelayProviders(source: profileAsset)
         XCTAssertEqual(providers["PolarisShortDramaEnabled"], InstagramRelayProvider(table: .justknobx, id: "14", isStrict: false))
         XCTAssertEqual(providers["PolarisMultiCaptionCarouselEnabled"], InstagramRelayProvider(table: .qex, id: "2404", isStrict: true))
-        let names = try XCTUnwrap(instagramQueryProviders(source: profileAsset, operation: "PolarisProfilePostsQuery"))
+        let names = try XCTUnwrap(instagramQueryProviders(source: profileAsset)["PolarisProfilePostsQuery"])
         XCTAssertEqual(names, ["PolarisMultiCaptionCarouselEnabled", "PolarisProductTagIndicatorEnabled", "PolarisReelsRecoDebugOverlayEnabled", "PolarisShortDramaEnabled"])
-        XCTAssertNil(instagramQueryProviders(source: profileAsset, operation: "PolarisSomethingElseQuery"))
+        XCTAssertNil(instagramQueryProviders(source: profileAsset)["PolarisSomethingElseQuery"])
         let variables = try instagramProvidedVariables(html: runtimePage, names: names, providers: providers)
         XCTAssertEqual(variables["__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider"] as? Bool, true)
         XCTAssertEqual(variables["__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider"] as? Bool, true)
         XCTAssertEqual(variables["__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider"] as? Bool, false, "gate 684, not JustKnobs 684")
         XCTAssertEqual(variables["__relay_internal__pv__PolarisShortDramaEnabledrelayprovider"] as? Bool, true)
         XCTAssertThrowsError(try instagramProvidedVariables(html: "<html></html>", names: names, providers: providers))
+    }
+
+    func testQueryProvidersComeFromEitherModuleAndLeaveFragmentsOut() {
+        let source = #"""
+        __d("ExampleQuery$Parameters",[],(function(){x={"__relay_internal__pv__Firstrelayprovider":r("First.relayprovider")}}),1);
+        __d("ExampleQuery.graphql",[],(function(){y={name:"__relay_internal__pv__Firstrelayprovider"},z={name:"__relay_internal__pv__Secondrelayprovider"}}),1);
+        __d("ExampleMutation.graphql",[],(function(){}),1);
+        __d("Example_thread.graphql",[],(function(){w={name:"__relay_internal__pv__Thirdrelayprovider"}}),1);
+        """#
+        XCTAssertEqual(instagramQueryProviders(source: source), ["ExampleQuery": ["First", "Second"], "ExampleMutation": []])
     }
 
     func testSearchResultsDecodeFromTheSearchBoxQuery() throws {

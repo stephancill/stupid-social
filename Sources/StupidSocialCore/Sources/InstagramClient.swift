@@ -45,7 +45,7 @@ public final class InstagramClient {
     static let asbdID = "359341"
     var webState: InstagramWebState?
     var docIds: [String: String] = [:]
-    /// Relay providers and the ones each profile query passes, from Instagram's bundles (`InstagramProfile.swift`).
+    /// Relay providers and the ones each query passes, from Instagram's bundles (`InstagramProfile.swift`).
     var relayProviders: [String: InstagramRelayProvider] = [:]
     var queryProviders: [String: [String]] = [:]
     var storyPageScriptURLs: Set<URL> = []

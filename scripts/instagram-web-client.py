@@ -146,6 +146,7 @@ class InstagramWebClient:
         self.doc_ids: dict[str, str] = {}
         self.cached_csrf_token: str | None = None
         self.direct_device_id: str | None = None
+        self.direct_sources: list[str] = []
         self._seed_cookies(credentials)
         self._load_cache()
 
@@ -345,6 +346,8 @@ class InstagramWebClient:
         # Without it IGDThreadDetailQuery fails with missing_required_variable_value (observed 2026-11-20).
         "__relay_internal__pv__IGDSafetyNoticesWebEnabledrelayprovider": False,
         "__relay_internal__pv__IGDHideSeenWhenReadReceiptsOffGKrelayprovider": False,
+        # Same for IGDThreadDetailQuery and IGDMessageListOffMsysQuery since 2026-12-15.
+        "__relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider": False,
     }
 
     def direct_page(self, path: str) -> str:
@@ -354,9 +357,11 @@ class InstagramWebClient:
         doc_ids = parse_doc_ids(html)
         for script_url in script_urls(html):
             try:
-                doc_ids.update(parse_doc_ids(self.request_text("GET", script_url, headers=self._base_asset_headers())))
+                source = self.request_text("GET", script_url, headers=self._base_asset_headers())
             except InstagramHTTPError:
                 continue
+            doc_ids.update(parse_doc_ids(source))
+            self.direct_sources.append(source)
         self.doc_ids.update(doc_ids)
         self._save_cache()
         match = re.search(r'"IGDMqttWebDeviceID",\[\],\{"clientId":"([^"]+)"', html)
@@ -366,7 +371,7 @@ class InstagramWebClient:
         return match.group(1)
 
     def direct_doc_id(self, operation: str, page_path: str) -> str:
-        if operation not in self.doc_ids:
+        if operation not in self.doc_ids or not any(f'__d("{operation}.graphql"' in source for source in self.direct_sources):
             self.direct_page(page_path)
         if doc_id := self.doc_ids.get(operation):
             return doc_id
@@ -473,6 +478,15 @@ class InstagramWebClient:
 
     def direct_graphql(self, operation: str, page_path: str, root_field: str, variables: dict[str, Any]) -> dict[str, Any]:
         doc_id = self.direct_doc_id(operation, page_path)
+        # Providers Instagram has added since, with the web client's own values, as the app sends them.
+        providers = relay_providers(self.direct_sources)
+        for name in query_providers(self.direct_sources, operation):
+            key = f"__relay_internal__pv__{name}relayprovider"
+            if key not in self.DIRECT_PROVIDED_VARIABLES:
+                if name not in providers:
+                    raise SystemExit(f"{operation}: no definition for provider {name}")
+                variables = {**variables, key: provider_value(page_objects(self._state().html), *providers[name])}
+                print(f"{operation} takes new provider {name}: {variables[key]}", file=sys.stderr)
         result = self.graphql_post(doc_id, variables, friendly_name=operation, root_field_name=root_field)
         if result.get("errors"):
             raise SystemExit(f"{operation} failed: {json.dumps(result['errors'])[:800]}")

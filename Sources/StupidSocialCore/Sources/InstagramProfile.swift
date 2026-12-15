@@ -76,14 +76,10 @@ extension InstagramClient {
     }
 
     /// Doc ids, each query's providers and each provider's definition from a page or bundle, kept for later queries.
-    private func learnQueries(from source: String) {
+    func learnQueries(from source: String) {
         docIds.merge(parseDocIds(source: source)) { _, new in new }
         relayProviders.merge(instagramRelayProviders(source: source)) { _, new in new }
-        for operation in ["PolarisProfilePageContentQuery", "PolarisProfilePostsQuery"] {
-            if let names = instagramQueryProviders(source: source, operation: operation) {
-                queryProviders[operation] = names
-            }
-        }
+        queryProviders.merge(instagramQueryProviders(source: source)) { _, new in new }
     }
 }
 
@@ -145,17 +141,23 @@ func instagramRelayProviders(source: String) -> [String: InstagramRelayProvider]
     return providers
 }
 
-/// The providers a query's `.graphql` module passes, or nil when the bundle doesn't define the query.
-func instagramQueryProviders(source: String, operation: String) -> [String]? {
-    guard let start = source.range(of: "__d(\"\(operation).graphql\"") else { return nil }
-    let rest = source[start.upperBound...]
-    let module = rest.range(of: "__d(").map { rest[..<$0.lowerBound] } ?? rest
-    guard let regex = try? NSRegularExpression(pattern: #"__relay_internal__pv__([A-Za-z0-9]+)relayprovider"#) else { return nil }
-    let text = String(module)
-    let names = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-        Range(match.range(at: 1), in: text).map { String(text[$0]) }
+/// The providers each query in a bundle passes, by operation, from its `<Operation>.graphql` and
+/// `<Operation>$Parameters` modules. Fragments (`<Name>_<field>.graphql`) are left out.
+func instagramQueryProviders(source: String) -> [String: [String]] {
+    guard let modules = try? NSRegularExpression(pattern: #"__d\("([A-Za-z0-9]+)(?:\.graphql|\$Parameters)""#),
+          let variables = try? NSRegularExpression(pattern: #"__relay_internal__pv__([A-Za-z0-9]+)relayprovider"#)
+    else { return [:] }
+    let text = source as NSString
+    var providers: [String: Set<String>] = [:]
+    for module in modules.matches(in: source, range: NSRange(location: 0, length: text.length)) {
+        let start = NSMaxRange(module.range)
+        let rest = NSRange(location: start, length: text.length - start)
+        let next = text.range(of: "__d(", range: rest)
+        let body = next.location == NSNotFound ? rest : NSRange(location: start, length: next.location - start)
+        let names = variables.matches(in: source, range: body).map { text.substring(with: $0.range(at: 1)) }
+        providers[text.substring(with: module.range(at: 1)), default: []].formUnion(names)
     }
-    return Array(Set(names)).sorted()
+    return providers.mapValues { $0.sorted() }
 }
 
 /// The query's provided variables as the web client computes them, from the page's `gkxData`, `qexData` and
@@ -166,7 +168,7 @@ func instagramProvidedVariables(html: String, names: [String], providers: [Strin
     var variables: [String: Any] = [:]
     for name in names {
         guard let provider = providers[name] else {
-            throw SourceError.serviceError("Instagram profile configuration is missing. Reconnect and try again.")
+            throw SourceError.serviceError("Instagram configuration is missing. Reconnect and try again.")
         }
         let (key, field) = provider.table.data
         func find(_ value: Any) -> Any? {
@@ -179,7 +181,7 @@ func instagramProvidedVariables(html: String, names: [String], providers: [Strin
             return (value as? [Any])?.lazy.compactMap(find).first
         }
         guard let value = objects.lazy.compactMap(find).first else {
-            throw SourceError.serviceError("Instagram profile configuration is missing. Reconnect and try again.")
+            throw SourceError.serviceError("Instagram configuration is missing. Reconnect and try again.")
         }
         let bool = value as? Bool
         variables["__relay_internal__pv__\(name)relayprovider"] = provider.isStrict ? bool == true : (bool ?? ((value as? NSNumber)?.boolValue ?? false))

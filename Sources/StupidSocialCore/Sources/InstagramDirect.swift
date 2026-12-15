@@ -290,6 +290,8 @@ extension InstagramClient {
         // Same for the thread detail query since 2026-11-20; it comes from a fragment, so the query's own module
         // doesn't list it. Compare against the web client's request when a Direct query starts failing.
         "__relay_internal__pv__IGDHideSeenWhenReadReceiptsOffGKrelayprovider": false,
+        // Same for the thread detail and older messages queries since 2026-12-15.
+        "__relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider": false,
     ]
 
     /// `IGDirectTextSendMutation`'s variables as the web client sends them (observed 2026-11-20); its older
@@ -595,6 +597,14 @@ extension InstagramClient {
         variables: [String: Any],
     ) async throws -> Root? {
         let docID = try await directDocID(credentials: credentials, operation: operation, pagePath: pagePath)
+        // Providers Instagram has added to the query since, with the web client's own values: without one the
+        // whole query fails.
+        let added = (queryProviders[operation] ?? []).filter { Self.directProvidedVariables["__relay_internal__pv__\($0)relayprovider"] == nil }
+        var variables = variables
+        if !added.isEmpty {
+            let state = try await ensureBootstrappedState(credentials: credentials)
+            try variables.merge(instagramProvidedVariables(html: state.html, names: added, providers: relayProviders)) { own, _ in own }
+        }
         let data = try await graphqlPost(credentials: credentials, docID: docID, variables: variables, friendlyName: operation, rootFieldName: rootField)
         guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SourceError.invalidResponse
@@ -613,11 +623,15 @@ extension InstagramClient {
     }
 
     /// Direct's doc IDs are only in the scripts of a real thread page; the inbox page has the inbox and thread
-    /// detail queries. Each page is loaded at most once per operation that is missing.
+    /// detail queries. Each page is loaded at most once per operation that is missing. A doc id found on another
+    /// page, such as the homepage, comes without the providers its query takes, so the Direct page is still read.
     private func directDocID(credentials: InstagramCredentials, operation: String, pagePath: String) async throws -> String {
-        if let docID = docIds[operation] { return docID }
+        if let docID = docIds[operation], queryProviders[operation] != nil { return docID }
         try await loadDirectPage(credentials: credentials, path: pagePath)
-        if let docID = docIds[operation] { return docID }
+        if let docID = docIds[operation] {
+            queryProviders[operation] = queryProviders[operation] ?? []
+            return docID
+        }
         throw SourceError.serviceError("Could not discover Instagram operation \(operation).")
     }
 
@@ -741,12 +755,11 @@ extension InstagramClient {
         let task = Task {
             try await ensureBootstrapped(credentials: credentials)
             let html = try await webTextRequest(credentials: credentials, method: "GET", url: URL(string: Self.baseURL + path)!, headers: basePageHeaders(credentials: credentials))
-            var discovered = parseDocIds(source: html)
+            learnQueries(from: html)
             for scriptURL in scriptURLs(html: html) {
                 guard let source = try? await webTextRequest(credentials: credentials, method: "GET", url: scriptURL, headers: baseAssetHeaders(credentials: credentials)) else { continue }
-                discovered.merge(parseDocIds(source: source)) { _, new in new }
+                learnQueries(from: source)
             }
-            docIds.merge(discovered) { _, new in new }
             if let deviceID = firstMatch(html, pattern: #""IGDMqttWebDeviceID",\[\],\{"clientId":"([^"]+)""#) {
                 directDeviceID = deviceID
             }
