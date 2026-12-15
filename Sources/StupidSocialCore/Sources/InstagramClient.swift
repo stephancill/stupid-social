@@ -119,24 +119,16 @@ public final class InstagramClient {
             throw SourceError.notConfigured
         }
 
-        let fields = ["selected_filters": "", "max_id": "", "jazoest": jazoest(csrfToken: credentials.csrfToken)]
-        async let newsData = webJSONRequest(
-            credentials: credentials,
-            method: "POST",
-            path: "/api/v1/news/inbox/",
-            headers: ["Content-Type": "application/x-www-form-urlencoded"],
-            body: formURLEncoded(fields).data(using: .utf8),
-        )
+        async let activity = activityInbox(credentials: credentials)
         async let directItems: [NotificationItem] = if enabledCategories.contains(.directMessages) {
             await (try? directMessages(credentials: credentials, includeMediaShares: includeDirectMediaShares)) ?? []
         } else {
             []
         }
 
-        let decoded = try await JSONDecoder().decode(InstagramNewsInboxResponse.self, from: newsData)
-        let allStories = (decoded.priorityStories ?? []) + (decoded.newStories ?? []) + (decoded.oldStories ?? [])
+        let inbox = try await activity
         var items = InstagramNotificationParser.parse(
-            stories: allStories,
+            stories: (inbox.newStories ?? []) + (inbox.oldStories ?? []),
             accountId: credentials.dsUserId,
             accountUsername: accountUsername,
             accountAvatarURL: accountAvatarURL,
@@ -146,6 +138,29 @@ public final class InstagramClient {
         await items.append(contentsOf: directItems)
 
         return items
+    }
+
+    /// The activity feed as the web client loads it. `/api/v1/news/inbox/`, which it used before, answers with the
+    /// web app's HTML since 2026-12-03.
+    private func activityInbox(credentials: InstagramCredentials) async throws -> InstagramActivityInbox {
+        let operation = "PolarisActivityFeedStoriesViewQuery"
+        guard let docID = try await homepageDocID(credentials: credentials, operation: operation) else {
+            throw SourceError.serviceError("Instagram's current page did not include its notifications.")
+        }
+        let data = try await graphqlPost(
+            credentials: credentials,
+            docID: docID,
+            variables: ["inbox_request_data": [String: Any](), "pending_request_data": [String: Any]()],
+            friendlyName: operation,
+            rootFieldName: "xdt_activity_inbox",
+            endpoint: "/graphql/query",
+        )
+        let response = try JSONDecoder().decode(InstagramActivityResponse.self, from: data)
+        guard let inbox = response.data?.inbox else {
+            let messages = response.errors?.compactMap(\.message).joined(separator: "; ") ?? ""
+            throw SourceError.serviceError("Instagram's notifications failed: \(messages.isEmpty ? "no message" : messages)")
+        }
+        return inbox
     }
 
     private func directMessages(credentials: InstagramCredentials, includeMediaShares: Bool) async throws -> [NotificationItem] {
@@ -238,14 +253,7 @@ public final class InstagramClient {
         guard !normalized.isEmpty else { return [] }
 
         let operation = "PolarisSearchBoxRefetchableQuery"
-        if docIds[operation] == nil {
-            let state = try await ensureBootstrappedState(credentials: credentials)
-            for url in scriptURLs(html: state.html) where docIds[operation] == nil {
-                let source = try await webTextRequest(credentials: credentials, method: "GET", url: url, headers: ["User-Agent": Self.webUserAgent])
-                docIds.merge(parseDocIds(source: source)) { _, new in new }
-            }
-        }
-        guard let docID = docIds[operation] else {
+        guard let docID = try await homepageDocID(credentials: credentials, operation: operation) else {
             throw SourceError.serviceError("Instagram's current page did not include its search.")
         }
         let variables: [String: Any] = [

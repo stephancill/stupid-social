@@ -36,13 +36,12 @@ enum InstagramNotificationParser {
         let actors = buildActors(from: story.args, blocks: parsedBlocks)
         let text = "\(buildActorSummary(actors: actors)) \(actionText)"
 
-        let mediaImageUrl = story.args.media?.first?.image ?? story.args.images?.first?.image
-        let imageURL = mediaImageUrl.flatMap(URL.init)
+        let imageURL = story.args.media?.image?.url.flatMap(URL.init)
         let storyURL = parseStoryURL(from: story.args.destination, accountId: accountId, accountUsername: accountUsername)
         let linkURL = storyURL ?? imageURL
 
         let target: NotificationTarget?
-        let targetId = story.args.media?.first?.id ?? parseStoryFeedItemID(from: story.args.destination) ?? story.pk
+        let targetId = story.args.media?.id ?? parseStoryFeedItemID(from: story.args.destination) ?? story.pk
         let targetAuthor = accountOwnerActor(accountId: accountId, accountUsername: accountUsername, accountAvatarURL: accountAvatarURL)
         if let content = contentAfterColon, !content.isEmpty {
             target = NotificationTarget(
@@ -201,10 +200,10 @@ enum InstagramNotificationParser {
 
     private static func avatarMap(from args: InstagramNewsStoryArgs) -> [String: String] {
         var map: [String: String] = [:]
-        if let id = args.profileId, let image = args.profileImage {
-            map[id] = image
+        for user in args.users ?? [] {
+            if let id = user.pk { map[id] = user.profilePicUrl }
         }
-        if let id = args.secondProfileId, let image = args.secondProfileImage {
+        if let id = args.profileId, let image = args.profileImage {
             map[id] = image
         }
         return map

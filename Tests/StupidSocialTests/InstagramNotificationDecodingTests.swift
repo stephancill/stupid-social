@@ -129,50 +129,79 @@ final class InstagramNotificationDecodingTests: XCTestCase {
         XCTAssertEqual(post.media.count, 1)
     }
 
-    func testDecodesNewsStoryWithStringProfileIds() throws {
+    func testDecodesActivityQuery() throws {
         let json = #"""
         {
-          "old_stories": [
-            {
-              "pk": "6810e562229487cc55184f369b248bef",
-              "notif_name": "story_like",
-              "story_type": 651,
-              "args": {
-                "rich_text": "{alice|#|bold|user?id=123} and {bob|#|bold|user?id=456} liked your story.",
-                "profile_id": "123",
-                "profile_name": "alice",
-                "profile_image": "https://example.com/alice.jpg",
-                "second_profile_id": "456",
-                "second_profile_image": "https://example.com/bob.jpg",
-                "timestamp": 1784028955.3639514,
-                "media": [
-                  {
-                    "id": "3940978710857393634_3022481654",
-                    "image": "https://example.com/story.jpg"
+          "data": {
+            "xdt_activity_inbox": {
+              "new_stories": [],
+              "old_stories": [
+                {
+                  "pk": "6810e562229487cc55184f369b248bef",
+                  "notif_name": "story_like",
+                  "type": 17,
+                  "story_type": 651,
+                  "args": {
+                    "rich_text": "{alice|000000|1|user?id=123}, {bob|000000|1|user?id=456} and 9 others liked your story.",
+                    "destination": "story_fullscreen?reel_id=42&feeditem_id=3940978710857393634_42",
+                    "profile_id": "123",
+                    "profile_name": "alice",
+                    "profile_image": "https://example.com/alice.jpg",
+                    "second_profile_image": "https://example.com/bob.jpg",
+                    "users": [
+                      { "pk": "123", "username": "alice", "profile_pic_url": "https://example.com/alice.jpg" },
+                      { "pk": "456", "username": "bob", "profile_pic_url": "https://example.com/bob.jpg" }
+                    ],
+                    "timestamp": 1784028955.3639514,
+                    "media": {
+                      "id": "3940978710857393634_42",
+                      "shortcode": "example",
+                      "image": { "url": "https://example.com/story.jpg" }
+                    }
                   }
-                ]
-              },
-              "counts": {}
+                },
+                {
+                  "pk": "follow",
+                  "notif_name": "user_followed",
+                  "type": 3,
+                  "story_type": 101,
+                  "args": {
+                    "rich_text": "{carol|000000|1|user?id=789} started following you.",
+                    "profile_id": "789",
+                    "profile_name": "carol",
+                    "users": [{ "pk": "789", "username": "carol", "profile_pic_url": null }],
+                    "timestamp": 1784028900.5,
+                    "media": null
+                  }
+                }
+              ]
             }
-          ]
+          }
         }
         """#.data(using: .utf8)!
 
-        let response = try JSONDecoder().decode(InstagramNewsInboxResponse.self, from: json)
-        let items = InstagramNotificationParser.parse(
-            stories: response.oldStories ?? [],
-            accountId: "70150151668",
-            accountUsername: "stephancill",
+        let response = try JSONDecoder().decode(InstagramActivityResponse.self, from: json)
+        let items = try InstagramNotificationParser.parse(
+            stories: XCTUnwrap(response.data?.inbox?.oldStories),
+            accountId: "42",
+            accountUsername: "me",
             accountAvatarURL: URL(string: "https://example.com/me.jpg"),
             enabledCategories: Set(InstagramNotificationCategory.allCases),
         )
 
-        XCTAssertEqual(items.count, 1)
-        XCTAssertEqual(items[0].network, .instagram)
+        XCTAssertEqual(items.map(\.type), [.reaction, .follow])
         XCTAssertEqual(items[0].actors.map(\.id), ["123", "456"])
-        XCTAssertEqual(items[0].text, "alice and 1 other liked your story")
-        XCTAssertEqual(items[0].target?.author?.id, "70150151668")
-        XCTAssertEqual(items[0].target?.author?.username, "stephancill")
+        XCTAssertEqual(items[0].actors.last?.avatarURL, URL(string: "https://example.com/bob.jpg"))
+        XCTAssertEqual(items[0].target?.imageURL, URL(string: "https://example.com/story.jpg"))
+        XCTAssertEqual(items[0].target?.likeCount, 11)
+        XCTAssertEqual(items[0].target?.author?.id, "42")
         XCTAssertEqual(items[0].target?.author?.avatarURL, URL(string: "https://example.com/me.jpg"))
+        XCTAssertNil(items[1].target)
+    }
+
+    func testActivityQueryKeepsInstagramsErrorWhenTheInboxIsMissing() throws {
+        let response = try JSONDecoder().decode(InstagramActivityResponse.self, from: Data(#"{"data":{"xdt_activity_inbox":null},"errors":[{"message":"execution error"}]}"#.utf8))
+        XCTAssertNil(response.data?.inbox)
+        XCTAssertEqual(response.errors?.first?.message, "execution error")
     }
 }

@@ -306,7 +306,7 @@ Design expectations:
 
 - Trigger an automatic refresh on `scenePhase == .active`.
 - X foreground automatic refresh performs a full notification fetch.
-- Successful X and Bluesky full fetches advance provider-side read state before the source refresh completes. Instagram's activity `POST /api/v1/news/inbox/` has the equivalent activity-read side effect; Instagram DM threads are intentionally not marked read.
+- Successful X and Bluesky full fetches advance provider-side read state before the source refresh completes. Instagram's activity query is sent as its web client sends it, without `mark_as_seen`; Instagram DM threads are intentionally not marked read.
 - Farcaster foreground automatic refresh may fetch notifications because it does not alter server-side read state.
 - Foreground automatic refresh updates the local cache and visible feed immediately.
 - Sources may reuse a recent fetch for automatic refreshes (`RefreshReason.background`); Instagram does for 5 minutes, and loads story pages only when the viewer opens them. Manual refresh always fetches.
@@ -401,7 +401,7 @@ Unread Instagram DM support uses the same cookie-authenticated mobile web reques
 - Derive unread DM threads locally by comparing the newest message's `timestamp_ms` against the viewer's `slide_read_receipts` watermark, ignoring latest messages sent by the viewer.
 - Normalize unread threads as `.message` `NotificationItem`s in the Instagram feed.
 - Messaging settings expose a Direct Messages toggle and a Posts and Reels toggle. When Posts and Reels is disabled, Direct threads whose latest message is `MESSAGE_INLINE_SHARE` are filtered out while text/story-reply messages can still appear.
-- Direct inbox failures are isolated from `news/inbox` notification failures so regular Instagram notifications continue to show if Direct is gated by a server prompt or transient response.
+- Direct inbox failures are isolated from activity query failures so regular Instagram notifications continue to show if Direct is gated by a server prompt or transient response.
 
 ## Apron Push
 

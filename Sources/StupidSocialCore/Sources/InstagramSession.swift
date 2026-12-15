@@ -157,6 +157,18 @@ extension InstagramClient {
         throw SourceError.serviceError("Could not discover Instagram operation.")
     }
 
+    /// An operation's doc id from the homepage's bundles, loaded only until one has it.
+    func homepageDocID(credentials: InstagramCredentials, operation: String) async throws -> String? {
+        if let docID = docIds[operation] { return docID }
+        let state = try await ensureBootstrappedState(credentials: credentials)
+        for url in scriptURLs(html: state.html) where docIds[operation] == nil {
+            let source = try await webTextRequest(credentials: credentials, method: "GET", url: url, headers: ["User-Agent": Self.webUserAgent])
+            let discovered = await parseDocIdsConcurrently(source: source)
+            docIds.merge(discovered) { _, new in new }
+        }
+        return docIds[operation]
+    }
+
     func discoverDocIds(credentials: InstagramCredentials) async throws {
         let state = try await refreshState(credentials: credentials)
         var discovered = parseDocIds(source: state.html)
@@ -422,6 +434,12 @@ func parseDocIds(source: String) -> [String: String] {
         result[String(source[nameRange])] = String(source[idRange])
     }
     return result
+}
+
+/// Bundles run to several megabytes, so callers on the main actor parse them off it.
+@concurrent
+func parseDocIdsConcurrently(source: String) async -> [String: String] {
+    parseDocIds(source: source)
 }
 
 func scriptURLs(html: String) -> [URL] {
