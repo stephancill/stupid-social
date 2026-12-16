@@ -60,13 +60,11 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
         }
         let account = await refreshedAccount()
         let categories = account?.enabledCategories ?? Set(InstagramNotificationCategory.allCases)
-        let includeDirectMediaShares = account?.directMediaSharesEnabled ?? true
         let items = try await reportingStatus {
             try await client.notifications(
                 enabledCategories: categories,
                 accountUsername: account?.username,
                 accountAvatarURL: account?.avatarURL,
-                includeDirectMediaShares: includeDirectMediaShares,
             )
         }
         lastNotifications = (Date(), items)
@@ -93,7 +91,6 @@ public final class InstagramNotificationSource: NotificationFetching, ProfileFet
             status: .valid,
             enabledCategories: account.enabledCategories,
             storiesEnabled: account.storiesEnabled,
-            directMediaSharesEnabled: account.directMediaSharesEnabled,
         )
         if updated.accountId != account.accountId || updated.username != account.username
             || updated.avatarURL != account.avatarURL || account.status != .valid

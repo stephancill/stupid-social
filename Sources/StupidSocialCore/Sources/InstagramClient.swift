@@ -5,7 +5,6 @@ public enum InstagramNotificationCategory: String, CaseIterable, Codable, Sendab
     case comments
     case likes
     case storyHighlights
-    case directMessages
 
     public var displayLabel: String {
         switch self {
@@ -13,8 +12,13 @@ public enum InstagramNotificationCategory: String, CaseIterable, Codable, Sendab
         case .comments: "Comments"
         case .likes: "Likes"
         case .storyHighlights: "Story Highlights"
-        case .directMessages: "Direct Messages"
         }
+    }
+
+    /// Saved categories, ignoring ones this build doesn't have: accounts saved before direct messages left the feed
+    /// (or by a device still on such a build) list `directMessages`.
+    static func known(_ rawValues: Set<String>) -> Set<Self> {
+        Set(rawValues.compactMap(Self.init))
     }
 
     static func category(for notifName: String) -> Self? {
@@ -113,31 +117,19 @@ public final class InstagramClient {
         enabledCategories: Set<InstagramNotificationCategory>,
         accountUsername: String? = nil,
         accountAvatarURL: URL? = nil,
-        includeDirectMediaShares: Bool = true,
     ) async throws -> [NotificationItem] {
         guard let credentials = try credentialStore.loadInstagramCredentials() else {
             throw SourceError.notConfigured
         }
 
-        async let activity = activityInbox(credentials: credentials)
-        async let directItems: [NotificationItem] = if enabledCategories.contains(.directMessages) {
-            await (try? directMessages(credentials: credentials, includeMediaShares: includeDirectMediaShares)) ?? []
-        } else {
-            []
-        }
-
-        let inbox = try await activity
-        var items = InstagramNotificationParser.parse(
+        let inbox = try await activityInbox(credentials: credentials)
+        return InstagramNotificationParser.parse(
             stories: (inbox.newStories ?? []) + (inbox.oldStories ?? []),
             accountId: credentials.dsUserId,
             accountUsername: accountUsername,
             accountAvatarURL: accountAvatarURL,
             enabledCategories: enabledCategories,
         )
-
-        await items.append(contentsOf: directItems)
-
-        return items
     }
 
     /// The activity feed as the web client loads it. `/api/v1/news/inbox/`, which it used before, answers with the
@@ -161,10 +153,6 @@ public final class InstagramClient {
             throw SourceError.serviceError("Instagram's notifications failed: \(messages.isEmpty ? "no message" : messages)")
         }
         return inbox
-    }
-
-    private func directMessages(credentials: InstagramCredentials, includeMediaShares: Bool) async throws -> [NotificationItem] {
-        try await InstagramDirectMessageParser.parse(threads: directInbox(), accountId: credentials.dsUserId, includeMediaShares: includeMediaShares)
     }
 
     func reelsTray() async throws -> [InstagramTrayItem] {

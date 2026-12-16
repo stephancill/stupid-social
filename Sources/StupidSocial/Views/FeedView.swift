@@ -938,11 +938,6 @@ private struct NotificationRow: View {
     private var previewContent: some View {
         if displayItem.item.type == .follow {
             EmptyView()
-        } else if displayItem.item.type == .message,
-                  shouldShowMessageImagePreview,
-                  let imageUrl = displayItem.item.target?.imageURL
-        {
-            messageImagePreview(url: imageUrl)
         } else if let targetText = displayItem.item.target?.text, !targetText.isEmpty,
                   displayItem.item.type == .reaction || displayItem.item.type == .fork || displayItem.item.type == .reply || displayItem.item.type == .mention || displayItem.item.type == .message || displayItem.item.type == .music
         {
@@ -960,18 +955,9 @@ private struct NotificationRow: View {
         }
     }
 
-    private var shouldShowMessageImagePreview: Bool {
-        guard let target = displayItem.item.target, target.imageURL != nil else { return false }
-        let text = target.text?.lowercased() ?? ""
-        return text.hasPrefix("sent a reel") || text.hasPrefix("sent a post") || text.hasPrefix("sent media")
-    }
-
     private var hasPreviewContent: Bool {
         if displayItem.item.type == .follow {
             return false
-        }
-        if displayItem.item.type == .message, shouldShowMessageImagePreview {
-            return true
         }
         if let targetText = displayItem.item.target?.text, !targetText.isEmpty,
            displayItem.item.type == .reaction || displayItem.item.type == .fork || displayItem.item.type == .reply || displayItem.item.type == .mention || displayItem.item.type == .message || displayItem.item.type == .music

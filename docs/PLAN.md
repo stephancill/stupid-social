@@ -15,8 +15,6 @@ Build an iOS app with xtool that shows a combined social network notifications f
 - Background polling targets roughly 15 minutes where Apple permits it. Chats refresh in the background the same way, loading chats with new messages into the local chat store so they open on them.
 - Manual refresh is supported.
 - Instagram story posting is supported from the in-app story composer.
-- Unread Instagram direct message threads are shown in the main notification feed when Instagram is connected.
-- Instagram messaging settings allow users to suppress DM notifications whose latest item is a shared post or reel.
 - Bluesky notifications are supported through the AT Protocol OAuth flow.
 - GitHub's authenticated For You activity is shown in the stories bar, grouped into one story reel per actor.
 - GitHub "starred your repository" events are notifications about the viewer's own repos, so they appear in the main notifications feed instead of the stories bar.
@@ -242,7 +240,7 @@ Observed X behavior:
 - The stories bar currently shows Spotify listening activity; Instagram stories are planned for the bar later.
 - The story viewer supports hardware-keyboard navigation (external/iPad keyboards and the Mac-compatibility path): Left/Right for prev/next slide, Shift+Left/Shift+Right for prev/next user, and Space to pause the slide timer.
 - Instagram story likes remain in the main notifications feed.
-- Unread Instagram DMs remain in the main notifications feed.
+- Instagram DMs appear on the Chats screen, not in the notifications feed.
 - Spotify listening activity is not shown in the main notifications list.
 - Spotify Messages chats appear on the Chats screen, not in the notifications feed.
 - Opening a Spotify Messages chat shows the full chat in the same chat screen as Apron: paged history, new messages polled while open, sending text, and the chat marked seen in Spotify once its newest incoming message is shown. Shared tracks show their artwork, artists, album, year and length, and play their 30-second preview inline; other shares open in Spotify.

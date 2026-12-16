@@ -392,17 +392,6 @@ Instagram story posting is current scope and uses the mobile web API path valida
 - Keep posting scoped to Instagram photo stories; do not add cross-posting abstractions until another network is implemented.
 - In the combined All Stories context, use a native inline menu from the story `+` affordance to choose the destination. Instagram is currently the only destination. In the Instagram stories context, skip the menu and open the composer directly.
 
-## Instagram Direct Notifications
-
-Unread Instagram DM support uses the same cookie-authenticated mobile web request stack as the rest of the Instagram integration.
-
-- Fetch direct inbox threads with the web inbox GraphQL query `PolarisDirectInboxMobileQuery` (see `docs/IMPLEMENTATION.md`); `direct_v2` REST no longer serves accounts on the new web inbox.
-- Include mobile web headers (`X-IG-App-ID: 1217981644879628`, `X-ASBD-ID`, CSRF, LSD when present, web session/device IDs, and explicit selected-cookie header).
-- Derive unread DM threads locally by comparing the newest message's `timestamp_ms` against the viewer's `slide_read_receipts` watermark, ignoring latest messages sent by the viewer.
-- Normalize unread threads as `.message` `NotificationItem`s in the Instagram feed.
-- Messaging settings expose a Direct Messages toggle and a Posts and Reels toggle. When Posts and Reels is disabled, Direct threads whose latest message is `MESSAGE_INLINE_SHARE` are filtered out while text/story-reply messages can still appear.
-- Direct inbox failures are isolated from activity query failures so regular Instagram notifications continue to show if Direct is gated by a server prompt or transient response.
-
 ## Apron Push
 
 Apron push (protocol §4.9) reaches the device through a Web Push endpoint that forwards to APNs.

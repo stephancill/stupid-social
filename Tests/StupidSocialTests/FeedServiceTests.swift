@@ -173,6 +173,20 @@ final class FeedServiceTests: XCTestCase {
     }
 
     /// Kept for the test's duration, as the cache's context needs its container.
+    @MainActor
+    func testCachedInstagramMessagesLeaveTheFeed() throws {
+        let cacheStore = try makeCacheStore()
+        try cacheStore.replaceAll([
+            item(id: "message", network: .instagram, type: .message, timestamp: .now),
+            item(id: "comment", network: .instagram, timestamp: .now),
+            item(id: "other", network: .linkedin, type: .message, timestamp: .now),
+        ])
+
+        _ = makeService([], cacheStore: cacheStore)
+
+        XCTAssertEqual(try Set(cacheStore.loadRecent().map(\.id)), ["comment", "other"])
+    }
+
     private var containers: [ModelContainer] = []
 
     @MainActor
@@ -194,13 +208,13 @@ final class FeedServiceTests: XCTestCase {
         )
     }
 
-    private func item(id: String, network: SocialNetwork = .farcaster, timestamp: Date) -> NotificationItem {
+    private func item(id: String, network: SocialNetwork = .farcaster, type: NotificationType = .reply, timestamp: Date) -> NotificationItem {
         NotificationItem(
             id: id,
             network: network,
             accountId: network.rawValue,
             sourceId: id,
-            type: .reply,
+            type: type,
             timestamp: timestamp,
             text: "Test",
             actors: [],

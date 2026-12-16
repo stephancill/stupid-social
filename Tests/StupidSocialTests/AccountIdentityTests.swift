@@ -113,7 +113,7 @@ final class AccountIdentityTests: XCTestCase {
         let accounts = makeTestAccountStore(suite: suite).store
         accounts.save(Account(id: "instagram", network: .instagram, remoteId: "42"))
         let metadata = accounts.metadata(for: "instagram")
-        metadata.instagramAccount = InstagramAccountMetadata(accountId: "42", username: "example", status: .valid, enabledCategories: [.likes], storiesEnabled: false, directMediaSharesEnabled: false)
+        metadata.instagramAccount = InstagramAccountMetadata(accountId: "42", username: "example", status: .valid, enabledCategories: [.likes], storiesEnabled: false)
         let original = metadata.instagramAccount
         let source = InstagramNotificationSource(client: InstagramClient(credentialStore: store, session: makeSession()), metadataStore: metadata)
         IdentityURLProtocol.handler = { _ in (503, "unavailable") }

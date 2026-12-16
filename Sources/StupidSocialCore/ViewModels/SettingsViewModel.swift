@@ -641,10 +641,6 @@ public final class SettingsViewModel: ObservableObject {
         updatePreferences(accountId) { $0.instagramStoriesEnabled = enabled }
     }
 
-    public func setInstagramDirectMediaShares(enabled: Bool, accountId: String) {
-        updatePreferences(accountId) { $0.instagramDirectMediaSharesEnabled = enabled }
-    }
-
     // MARK: Removing
 
     /// Removes the account from every device, with its credentials and cached items. Telegram signs out

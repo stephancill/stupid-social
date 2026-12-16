@@ -71,7 +71,6 @@ public struct AccountPreferences: Codable, Hashable, Sendable {
     public var farcasterCategories: Set<FarcasterNotificationCategory>?
     public var instagramCategories: Set<InstagramNotificationCategory>?
     public var instagramStoriesEnabled: Bool?
-    public var instagramDirectMediaSharesEnabled: Bool?
     /// The display name asked for when signing in to an Apron server.
     public var apronRequestedName: String?
 
@@ -80,15 +79,22 @@ public struct AccountPreferences: Codable, Hashable, Sendable {
         farcasterCategories: Set<FarcasterNotificationCategory>? = nil,
         instagramCategories: Set<InstagramNotificationCategory>? = nil,
         instagramStoriesEnabled: Bool? = nil,
-        instagramDirectMediaSharesEnabled: Bool? = nil,
         apronRequestedName: String? = nil,
     ) {
         self.xCategories = xCategories
         self.farcasterCategories = farcasterCategories
         self.instagramCategories = instagramCategories
         self.instagramStoriesEnabled = instagramStoriesEnabled
-        self.instagramDirectMediaSharesEnabled = instagramDirectMediaSharesEnabled
         self.apronRequestedName = apronRequestedName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        xCategories = try container.decodeIfPresent(Set<XNotificationCategory>.self, forKey: .xCategories)
+        farcasterCategories = try container.decodeIfPresent(Set<FarcasterNotificationCategory>.self, forKey: .farcasterCategories)
+        instagramCategories = try container.decodeIfPresent(Set<String>.self, forKey: .instagramCategories).map(InstagramNotificationCategory.known)
+        instagramStoriesEnabled = try container.decodeIfPresent(Bool.self, forKey: .instagramStoriesEnabled)
+        apronRequestedName = try container.decodeIfPresent(String.self, forKey: .apronRequestedName)
     }
 }
 

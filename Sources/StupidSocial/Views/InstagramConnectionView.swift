@@ -16,17 +16,8 @@ struct InstagramConnectionView: View {
                 ))
             }
 
-            Section("Messaging") {
-                Toggle("Direct Messages", isOn: binding(.directMessages, account: account))
-                Toggle("Posts and Reels", isOn: Binding(
-                    get: { account.preferences.instagramDirectMediaSharesEnabled ?? true },
-                    set: { viewModel.setInstagramDirectMediaShares(enabled: $0, accountId: account.id) },
-                ))
-                .disabled(!viewModel.instagramCategories(account).contains(.directMessages))
-            }
-
             Section("Notification Types") {
-                ForEach(InstagramNotificationCategory.allCases.filter { $0 != .directMessages }, id: \.self) { category in
+                ForEach(InstagramNotificationCategory.allCases, id: \.self) { category in
                     Toggle(category.displayLabel, isOn: binding(category, account: account))
                 }
             }

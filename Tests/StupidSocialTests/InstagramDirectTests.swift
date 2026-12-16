@@ -64,29 +64,20 @@ final class InstagramDirectTests: XCTestCase {
         XCTAssertEqual(thread.messages.first?.reactions?.first?.reaction, "❤️")
     }
 
-    func testFeedShowsUnreadIncomingMessagesOnly() throws {
-        let unread = try thread(messages: [text(id: "m2", sender: friendFbid, ms: "1800000002000", body: "Hi")], viewerReadAt: "1800000001000")
-        let read = try thread(messages: [text(id: "m2", sender: friendFbid, ms: "1800000002000", body: "Hi")], viewerReadAt: "1800000002000")
-        let own = try thread(messages: [text(id: "m3", sender: viewerFbid, ms: "1800000003000", body: "Yo")], viewerReadAt: "0")
+    func testDescribesReelShares() throws {
+        let message = try XCTUnwrap(thread(messages: [reelShare(id: "m4", sender: friendFbid, ms: "1800000004000")], viewerReadAt: "0").messages.first)
 
-        let items = InstagramDirectMessageParser.parse(threads: [unread, read, own], accountId: "9", includeMediaShares: true)
-
-        XCTAssertEqual(items.map(\.id), ["instagram:direct:555:m2"])
-        XCTAssertEqual(items.first?.text, "friend sent you a message")
-        XCTAssertEqual(items.first?.target?.text, "Hi")
-        XCTAssertEqual(items.first?.actors.first?.id, "1")
+        XCTAssertEqual(InstagramDirectMessageParser.preview(of: message), "Sent a reel")
+        XCTAssertEqual(InstagramDirectMessageParser.shareKind(of: message), .reel)
     }
 
-    func testFeedDescribesAndFiltersReelShares() throws {
-        let share = try thread(messages: [reelShare(id: "m4", sender: friendFbid, ms: "1800000004000")], viewerReadAt: "0")
+    func testSavedDirectMessagesCategoryIsIgnored() throws {
+        let saved = Data(#"{"instagramCategories": ["likes", "directMessages"], "instagramStoriesEnabled": false, "instagramDirectMediaSharesEnabled": false}"#.utf8)
+        let preferences = try JSONDecoder().decode(AccountPreferences.self, from: saved)
 
-        let items = InstagramDirectMessageParser.parse(threads: [share], accountId: "9", includeMediaShares: true)
-        XCTAssertEqual(items.first?.text, "friend sent you a reel")
-        XCTAssertEqual(items.first?.target?.text, "Sent a reel")
-        XCTAssertEqual(items.first?.target?.url?.absoluteString, "https://www.instagram.com/reel/abc/")
-        XCTAssertEqual(items.first?.target?.imageURL?.absoluteString, "https://example.com/reel.jpg")
-
-        XCTAssertTrue(InstagramDirectMessageParser.parse(threads: [share], accountId: "9", includeMediaShares: false).isEmpty)
+        XCTAssertEqual(preferences.instagramCategories, [.likes])
+        XCTAssertEqual(preferences.instagramStoriesEnabled, false)
+        XCTAssertEqual(try JSONDecoder().decode(AccountPreferences.self, from: JSONEncoder().encode(preferences)), preferences)
     }
 
     @MainActor

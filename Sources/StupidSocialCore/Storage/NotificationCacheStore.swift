@@ -56,6 +56,18 @@ public final class NotificationCacheStore {
         try context.save()
     }
 
+    /// Drops a network's direct messages, keeping its other items.
+    func deleteMessages(network: SocialNetwork) throws {
+        let networkRawValue = network.rawValue
+        let typeRawValue = NotificationType.message.rawValue
+        let descriptor = FetchDescriptor<CachedNotification>(predicate: #Predicate { $0.networkRawValue == networkRawValue && $0.typeRawValue == typeRawValue })
+        for item in try context.fetch(descriptor) {
+            context.delete(item)
+        }
+
+        try context.save()
+    }
+
     /// Replaces one account's items, such as one Apron server's rooms after a live update.
     func replaceAccount(_ items: [NotificationItem], network: SocialNetwork, accountId: String, now: Date = Date()) throws {
         // Filtered by the store rather than in Swift, which loaded every network's items on the main thread for each

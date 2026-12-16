@@ -51,7 +51,6 @@ enum AccountMigration {
                 account.avatarURL = instagram?.avatarURL
                 account.preferences.instagramCategories = instagram?.enabledCategories
                 account.preferences.instagramStoriesEnabled = instagram?.storiesEnabled
-                account.preferences.instagramDirectMediaSharesEnabled = instagram?.directMediaSharesEnabled
             }
         }
 
