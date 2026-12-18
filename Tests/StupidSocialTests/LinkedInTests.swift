@@ -175,7 +175,7 @@ final class LinkedInTests: XCTestCase {
             conversation: conversationJSON(unread: 2, lastReadAt: 3500, lastActivityAt: 5000, last: messages[0]),
             messages: messages,
         )
-        let adapter = LinkedInChatAdapter(client: stubbedClient(), conversationUrn: conversation, title: "Pat Friend")
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "linkedin-test-account", conversationUrn: conversation, title: "Pat Friend")
         let chat = try StoredChat(adapter)
         try await chat.loadNewest()
 
@@ -216,7 +216,7 @@ final class LinkedInTests: XCTestCase {
         let messages = [message(1, from: friend, text: "question", at: 1000)]
         LinkedInURLProtocol.reset()
         LinkedInURLProtocol.handler = routes(conversation: conversationJSON(unread: 0, lastReadAt: 1000, lastActivityAt: 1000, last: messages[0]), messages: messages)
-        let adapter = LinkedInChatAdapter(client: stubbedClient(), conversationUrn: conversation, title: "Pat Friend")
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "linkedin-test-account", conversationUrn: conversation, title: "Pat Friend")
         let chat = try StoredChat(adapter)
         try await chat.loadNewest()
         LinkedInURLProtocol.requests = []
@@ -288,7 +288,7 @@ final class LinkedInTests: XCTestCase {
         let messages = [message(1, from: friend, text: "question", at: 1000)]
         LinkedInURLProtocol.reset()
         LinkedInURLProtocol.handler = routes(conversation: conversationJSON(unread: 0, lastReadAt: 1000, lastActivityAt: 1000, last: messages[0]), messages: messages)
-        let adapter = LinkedInChatAdapter(client: stubbedClient(), conversationUrn: conversation, title: "Pat Friend")
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "linkedin-test-account", conversationUrn: conversation, title: "Pat Friend")
         let chat = try StoredChat(adapter)
         try await chat.loadNewest()
         XCTAssertEqual(adapter.pollInterval, .seconds(10), "without a live feed it polls quickly")
@@ -313,6 +313,190 @@ final class LinkedInTests: XCTestCase {
         let recalled = try JSONDecoder().decode(LinkedInMessage.self, from: Data(message(2, from: friend, text: "", at: 2000, format: "RECALLED").utf8))
         adapter.handle(.message(conversationUrn: conversation, recalled))
         XCTAssertTrue(chat.messages[1].isDeleted)
+    }
+
+    // MARK: Media, mentions, receipts, mute and archive
+
+    /// Routes for an upload: the metadata answer, then the `PUT`, then the rest as `routes` answers them.
+    private func uploadRoutes(conversation conversationBody: String, messages: [String], receipts: String = "[]") -> (URLRequest, Data) -> (Int, String) {
+        let base = routes(conversation: conversationBody, messages: messages)
+        return { request, body in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("voyagerVideoDashMediaUploadMetadata") {
+                return (200, #"{"value": {"urn": "urn:li:digitalmediaAsset:ASSET1", "type": "SINGLE", "singleUploadUrl": "https://www.linkedin.com/dms-uploads/sp/ASSET1/0?ut=x", "singleUploadHeaders": {"media-type-family": "STILLIMAGE"}}}"#)
+            }
+            if url.contains("/dms-uploads/") { return (201, "") }
+            if url.contains("messengerSeenReceipts.") {
+                return (200, #"{"data": {"messengerSeenReceiptsByConversation": {"elements": "# + receipts + "}}}")
+            }
+            return base(request, body)
+        }
+    }
+
+    private func sentMessage() throws -> [String: Any] {
+        let create = try XCTUnwrap(LinkedInURLProtocol.requests.first { $0.url.contains("action=createMessage") })
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: create.body) as? [String: Any])
+        return try XCTUnwrap(body["message"] as? [String: Any])
+    }
+
+    func testSendsPhotosFilesAndVoiceMessages() async throws {
+        let messages = [message(1, from: friend, text: "question", at: 1000)]
+        LinkedInURLProtocol.reset()
+        LinkedInURLProtocol.handler = uploadRoutes(conversation: conversationJSON(unread: 0, lastReadAt: 1000, lastActivityAt: 1000, last: messages[0]), messages: messages)
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "linkedin-test-account", conversationUrn: conversation, title: "Pat Friend")
+        let chat = try StoredChat(adapter)
+        try await chat.loadNewest()
+        XCTAssertTrue(adapter.acceptsAttachments)
+
+        LinkedInURLProtocol.requests = []
+        let photo = ChatAttachment(data: Data([1, 2, 3]), mimeType: "image/png", filename: "photo.png", isImage: true)
+        _ = try await adapter.send(ChatOutgoing(text: "look", attachment: photo, replyToId: nil))
+        let metadata = try XCTUnwrap(LinkedInURLProtocol.requests.first { $0.url.contains("voyagerVideoDashMediaUploadMetadata?action=upload") })
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: metadata.body) as? [String: AnyHashable], ["mediaUploadType": "MESSAGING_PHOTO_ATTACHMENT", "fileSize": 3, "filename": "photo.png"])
+        let put = try XCTUnwrap(LinkedInURLProtocol.requests.first { $0.method == "PUT" })
+        XCTAssertEqual(put.url, "https://www.linkedin.com/dms-uploads/sp/ASSET1/0?ut=x")
+        XCTAssertEqual(put.body, Data([1, 2, 3]))
+        XCTAssertEqual(put.headers["media-type-family"], "STILLIMAGE")
+        XCTAssertEqual(put.headers["Content-Type"], "image/png")
+        var sent = try sentMessage()
+        XCTAssertEqual((sent["body"] as? [String: Any])?["text"] as? String, "look")
+        let file = try XCTUnwrap((sent["renderContentUnions"] as? [[String: Any]])?.first?["file"] as? [String: AnyHashable])
+        XCTAssertEqual(file, ["assetUrn": "urn:li:digitalmediaAsset:ASSET1", "byteSize": 3, "mediaType": "image/png", "name": "photo.png"])
+
+        LinkedInURLProtocol.requests = []
+        let pdf = ChatAttachment(data: Data([4]), mimeType: "application/pdf", filename: "cv.pdf", isImage: false)
+        _ = try await adapter.send(ChatOutgoing(text: "", attachment: pdf, replyToId: nil))
+        let fileMetadata = try XCTUnwrap(LinkedInURLProtocol.requests.first { $0.url.contains("voyagerVideoDashMediaUploadMetadata") })
+        XCTAssertEqual(try (JSONSerialization.jsonObject(with: fileMetadata.body) as? [String: Any])?["mediaUploadType"] as? String, "MESSAGING_FILE_ATTACHMENT")
+
+        LinkedInURLProtocol.requests = []
+        let recording = FileManager.default.temporaryDirectory.appending(path: "linkedin-voice-\(UUID().uuidString).m4a")
+        try Data([9, 9]).write(to: recording)
+        _ = try await adapter.send(voice: ChatVoiceNote(fileURL: recording, duration: 1.25, waveform: []), replyToId: nil)
+        let voiceMetadata = try XCTUnwrap(LinkedInURLProtocol.requests.first { $0.url.contains("voyagerVideoDashMediaUploadMetadata") })
+        XCTAssertEqual(try (JSONSerialization.jsonObject(with: voiceMetadata.body) as? [String: Any])?["mediaUploadType"] as? String, "VOICE_MESSAGE")
+        sent = try sentMessage()
+        let audio = try XCTUnwrap((sent["renderContentUnions"] as? [[String: Any]])?.first?["audio"] as? [String: AnyHashable])
+        XCTAssertEqual(audio, ["assetUrn": "urn:li:digitalmediaAsset:ASSET1", "duration": 1250])
+
+        LinkedInURLProtocol.requests = []
+        let large = ChatAttachment(data: Data(count: LinkedInClient.maxUploadBytes + 1), mimeType: "video/mp4", filename: "long.mp4", isImage: false)
+        do {
+            _ = try await adapter.send(ChatOutgoing(text: "", attachment: large, replyToId: nil))
+            XCTFail("over the limit")
+        } catch {}
+        XCTAssertTrue(LinkedInURLProtocol.requests.isEmpty, "nothing is uploaded over 20 MB")
+    }
+
+    func testMediaLoadsWithTheSessionAndMentionsAndReceiptsMap() async throws {
+        let media = "https://www.linkedin.com/dms/prv/image/v2/ASSET/messaging-image-720/B/0/1?m=x&t=y"
+        let voice = "https://www.linkedin.com/dms/prv/vid/v2/VOICE/messaging-audio-analyzed/B/0/1?m=x&t=y"
+        let mentioning = """
+        {"entityUrn": "\(messageUrn(2))", "deliveredAt": 2000,
+         "sender": {"hostIdentityUrn": "\(friend)", "entityUrn": "urn:li:msg_messagingParticipant:\(friend)"},
+         "body": {"text": "hey Me Self look", "attributes": [{"start": 4, "length": 7, "attributeKind": {"bold": null, "entity": {"urn": "\(me)"}}}]},
+         "messageBodyRenderFormat": "DEFAULT", "reactionSummaries": [], "renderContent": [{"vectorImage": {"rootUrl": "\(media)", "artifacts": []}}]}
+        """
+        let messages = [
+            message(4, from: me, text: "later", at: 4000),
+            message(3, from: me, text: "", at: 3000, render: #"[{"audio": {"duration": 1500, "url": "\#(voice)"}}]"#),
+            mentioning,
+        ]
+        LinkedInURLProtocol.reset()
+        LinkedInURLProtocol.handler = uploadRoutes(
+            conversation: conversationJSON(unread: 0, lastReadAt: 4000, lastActivityAt: 4000, last: messages[0]),
+            messages: messages,
+            receipts: #"[{"seenAt": 3500, "message": {"entityUrn": "\#(messageUrn(3))"}, "seenByParticipant": {"hostIdentityUrn": "\#(friend)"}}]"#,
+        )
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "acct", conversationUrn: conversation, title: "Pat Friend")
+        let chat = try StoredChat(adapter)
+        try await chat.loadNewest()
+        let shown = chat.messages
+        XCTAssertEqual(shown.map(\.id), [2, 3, 4].map(messageUrn))
+
+        guard case let .image(url, _, _, _, _) = shown[0].embeds.first else { return XCTFail("photo") }
+        XCTAssertEqual(url.scheme, "limedia")
+        XCTAssertEqual(LinkedInMediaURL.parse(url)?.accountId, "acct")
+        XCTAssertEqual(LinkedInMediaURL.parse(url)?.url.absoluteString, media)
+        XCTAssertEqual(try LinkedInMediaURL.make(XCTUnwrap(URL(string: "https://media.licdn.com/dms/image/a.jpg")), accountId: "acct").scheme, "https", "public media loads as it is")
+        XCTAssertEqual(shown[0].mentions, [ChatMessageMention(range: NSRange(location: 4, length: 7), userId: me)])
+        guard case let .voice(previewId, duration, _) = shown[1].embeds.first else { return XCTFail("voice") }
+        XCTAssertEqual(URL(string: previewId).flatMap(LinkedInMediaURL.parse)?.url.absoluteString, voice)
+        XCTAssertEqual(duration, 1.5)
+
+        XCTAssertNil(adapter.receipt(for: shown[0]), "only the user's own messages have receipts")
+        XCTAssertEqual(adapter.receipt(for: shown[1]), .seen)
+        XCTAssertEqual(adapter.receipt(for: shown[2]), .sent)
+        adapter.handle(.seen(LinkedInSeenReceipt(seenAt: 4500, message: .init(entityUrn: messageUrn(4)), seenByParticipant: .init(hostIdentityUrn: friend))))
+        XCTAssertEqual(adapter.receipt(for: shown[2]), .seen)
+        adapter.handle(.seen(LinkedInSeenReceipt(seenAt: 9000, message: .init(entityUrn: "urn:li:msg_message:(other)"), seenByParticipant: .init(hostIdentityUrn: friend))))
+        XCTAssertNotNil(adapter.state().flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["seenAt"])
+
+        // Mentions are written as `@<urn>` in the composer and sent by position.
+        XCTAssertEqual(adapter.mentionNames, [friend: "Pat Friend"])
+        XCTAssertEqual(adapter.mentionSuggestions(for: "pa"), [], "one-to-one chats offer no mentions")
+        let resolved = LinkedInChatAdapter.resolvingMentions(in: "hi @\(friend) and @urn:li:fsd_profile:NOBODY", names: adapter.mentionNames)
+        XCTAssertEqual(resolved.text, "hi Pat Friend and @urn:li:fsd_profile:NOBODY")
+        XCTAssertEqual(resolved.mentions, [LinkedInMention(start: 3, length: 10, urn: friend)])
+        XCTAssertEqual(LinkedInChatAdapter.writingMentions(of: LinkedInText(text: "hi Pat Friend", mentions: resolved.mentions)), "hi @\(friend)")
+
+        LinkedInURLProtocol.requests = []
+        _ = try await adapter.send(ChatOutgoing(text: "hi @\(friend)", attachment: nil, replyToId: nil))
+        let body = try XCTUnwrap(sentMessage()["body"] as? [String: Any])
+        XCTAssertEqual(body["text"] as? String, "hi Pat Friend")
+        let attribute = try XCTUnwrap((body["attributes"] as? [[String: Any]])?.first)
+        XCTAssertEqual(attribute["start"] as? Int, 3)
+        XCTAssertEqual(attribute["length"] as? Int, 10)
+        XCTAssertEqual(((attribute["attributeKindUnion"] as? [String: Any])?["entity"] as? [String: String])?["urn"], friend)
+    }
+
+    func testMuteArchiveAndArchivedChats() async throws {
+        let messages = [message(1, from: friend, text: "question", at: 1000)]
+        LinkedInURLProtocol.reset()
+        LinkedInURLProtocol.handler = routes(conversation: conversationJSON(unread: 0, lastReadAt: 1000, lastActivityAt: 1000, last: messages[0]), messages: messages)
+        let adapter = LinkedInChatAdapter(client: stubbedClient(), accountId: "acct", conversationUrn: conversation, title: "Pat Friend")
+
+        try await adapter.setMuted(true)
+        var request = try XCTUnwrap(LinkedInURLProtocol.requests.last)
+        XCTAssertEqual(request.url, "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerConversations/\(LinkedInClient.restli(conversation))")
+        XCTAssertEqual(String(data: request.body, encoding: .utf8), #"{"patch":{"$set":{"notificationStatus":"MUTE"}}}"#)
+        try await adapter.setMuted(false)
+        request = try XCTUnwrap(LinkedInURLProtocol.requests.last)
+        XCTAssertTrue(String(decoding: request.body, as: UTF8.self).contains("ACTIVE"))
+
+        try await adapter.setArchived(true)
+        request = try XCTUnwrap(LinkedInURLProtocol.requests.last)
+        XCTAssertEqual(request.url, "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerConversations?action=addCategory")
+        let archiveBody = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: AnyHashable])
+        XCTAssertEqual(archiveBody, ["conversationUrns": [conversation], "category": "ARCHIVE"])
+        try await adapter.setArchived(false)
+        XCTAssertEqual(LinkedInURLProtocol.requests.last?.url, "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerConversations?action=removeCategory")
+
+        // The list files a chat LinkedIn archived under the archive, even while it keeps the primary inbox's category.
+        let archivedUrn = "urn:li:msg_conversation:(urn:li:fsd_profile:ME000,2-ARCHIVED==)"
+        let inbox = conversationJSON(unread: 0, lastReadAt: 1000, lastActivityAt: 1000, last: messages[0])
+        let archived = inbox.replacingOccurrences(of: conversation, with: archivedUrn).replacingOccurrences(of: #""notificationStatus""#, with: #""categories": ["ARCHIVE", "PRIMARY_INBOX"], "notificationStatus""#)
+        let meJSON = meJSON
+        LinkedInURLProtocol.handler = { request, _ in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/voyager/api/me") { return (200, meJSON) }
+            guard url.contains("messengerConversations.9501") else { return (404, "{}") }
+            let elements = url.contains("ARCHIVE") ? archived : [inbox, archived].joined(separator: ",")
+            return (200, #"{"data": {"messengerConversationsByCategoryQuery": {"elements": ["# + elements + #"], "metadata": {}}}}"#)
+        }
+        let page = try await stubbedClient().chatList()
+        XCTAssertEqual(page.chats.map(\.destination), [.linkedin(conversationUrn: conversation)])
+        XCTAssertEqual(page.archived?.map(\.destination), [.linkedin(conversationUrn: archivedUrn)])
+    }
+
+    func testSeenReceiptEventsParse() {
+        guard case let .event(.seen(receipt)) = LinkedInLiveFeed.parse(decorated(
+            "messageSeenReceiptsTopic", field: "doDecorateSeenReceiptMessengerRealtimeDecoration",
+            result: #"{"seenAt": 7000, "message": {"entityUrn": "\#(messageUrn(7))"}, "seenByParticipant": \#(participant(friend, first: "Pat", last: "Friend"))}"#,
+        )) else { return XCTFail("seen") }
+        XCTAssertEqual(receipt.seenByParticipant.hostIdentityUrn, friend)
+        XCTAssertEqual(receipt.message.entityUrn, messageUrn(7))
+        XCTAssertEqual(receipt.seenAt, 7000)
     }
 
     func testRedirectToLoginReadsAsSignedOut() async throws {

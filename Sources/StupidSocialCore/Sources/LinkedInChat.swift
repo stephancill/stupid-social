@@ -5,15 +5,23 @@ extension LinkedInClient: ChatListProvider {
         .linkedin
     }
 
-    /// The newest 40 chats of the primary inbox, as LinkedIn's Messaging page lists them; chats filed elsewhere,
-    /// such as spam, are left out. LinkedIn's archive isn't read.
+    /// The newest 40 chats of the primary inbox, as LinkedIn's Messaging page lists them, and the newest 20 of its
+    /// archive; chats filed elsewhere, such as spam, are left out. An archived chat can still be in the primary
+    /// inbox's category, so it is listed as archived. `archived` is `nil` when the archive didn't load.
     public func chatList() async throws -> ChatListPage {
         let viewerUrn = try await me().profileUrn
+        async let loadingArchive = try? conversations(archived: true).conversations
         var (conversations, cursor) = try await conversations()
         if let cursor {
             try await conversations += self.conversations(cursor: cursor).conversations
         }
-        return ChatListPage(chats: conversations.map { Self.chatSummary($0, viewerUrn: viewerUrn) }, archived: [])
+        let archive = await loadingArchive
+        let archivedUrns = Set((archive ?? []).map(\.entityUrn))
+        let inbox = conversations.filter { !$0.isArchived && !archivedUrns.contains($0.entityUrn) }
+        return ChatListPage(
+            chats: inbox.map { Self.chatSummary($0, viewerUrn: viewerUrn) },
+            archived: archive.map { $0.map { Self.chatSummary($0, viewerUrn: viewerUrn) } },
+        )
     }
 
     static func chatSummary(_ conversation: LinkedInConversation, viewerUrn: String) -> ChatSummary {

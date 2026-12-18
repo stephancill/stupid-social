@@ -207,7 +207,7 @@ final class AppContainer {
     func linkedinChatFactory(accountId: String, conversationUrn: String, title: String) -> (() -> ChatViewModel)? {
         guard let component = services.component(id: accountId), let client = component.linkedinClient else { return nil }
         let liveFeed = component.linkedinLiveFeed
-        return { AdapterChatViewModel(adapter: LinkedInChatAdapter(client: client, conversationUrn: conversationUrn, title: title, liveFeed: liveFeed), accountId: accountId) }
+        return { AdapterChatViewModel(adapter: LinkedInChatAdapter(client: client, accountId: accountId, conversationUrn: conversationUrn, title: title, liveFeed: liveFeed), accountId: accountId) }
     }
 
     /// `nil` until the X Chat PIN has unlocked the account's keys.

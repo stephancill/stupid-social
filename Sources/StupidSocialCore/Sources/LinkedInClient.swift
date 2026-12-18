@@ -66,10 +66,14 @@ public final class LinkedInClient: @unchecked Sendable {
         static let messagesSync = "messengerMessages.5846eeb71c981f11e0134cb6626cc314"
         /// (deliveredAt, conversationUrn, countBefore, countAfter): the messages before a time, oldest first.
         static let messagesByTimestamp = "messengerMessages.d8ea76885a52fd5dc5c317078ab7c977"
+        /// (conversationUrn): each other participant's latest seen message (`get-seen-receipts-by-conversation`,
+        /// observed 2026-12-18).
+        static let seenReceipts = "messengerSeenReceipts.cf8308879a4c9fda117866cac4d163ea"
     }
 
     static let notificationsDecoration = "com.linkedin.voyager.dash.deco.identity.notifications.CardsCollectionWithInjectionsNoPills-25"
     static let primaryInbox = "(predicateUnions:List((conversationCategoryPredicate:(category:PRIMARY_INBOX))))"
+    static let archive = "(predicateUnions:List((conversationCategoryPredicate:(category:ARCHIVE))))"
 
     private let credentialStore: KeychainCredentialStore
     private let session: URLSession
@@ -112,12 +116,13 @@ public final class LinkedInClient: @unchecked Sendable {
     // MARK: Messaging reads
 
     /// One page of the primary inbox, newest first, and the cursor to the next.
-    func conversations(cursor: String? = nil) async throws -> (conversations: [LinkedInConversation], nextCursor: String?) {
+    /// `archived` reads LinkedIn's archive instead.
+    func conversations(cursor: String? = nil, archived: Bool = false) async throws -> (conversations: [LinkedInConversation], nextCursor: String?) {
         let mailbox = try await me().profileUrn
         let anchor = cursor.map { ",nextCursor:\($0)" } ?? ""
         let response: LinkedInGraphQL<LinkedInConversationsData> = try await graphQL(
             Query.conversationsByCategory,
-            variables: "(query:\(Self.primaryInbox),count:20,mailboxUrn:\(Self.restli(mailbox))\(anchor))",
+            variables: "(query:\(archived ? Self.archive : Self.primaryInbox),count:20,mailboxUrn:\(Self.restli(mailbox))\(anchor))",
         )
         let page = response.data.messengerConversationsByCategoryQuery
         return (page.elements, page.metadata?.nextCursor)
@@ -150,12 +155,25 @@ public final class LinkedInClient: @unchecked Sendable {
         return (page.elements, page.metadata?.prevCursor != nil && !page.elements.isEmpty)
     }
 
+    /// Each other participant's latest seen message. Empty when the viewer has read receipts turned off.
+    func seenReceipts(conversationUrn: String) async throws -> [LinkedInSeenReceipt] {
+        let response: LinkedInGraphQL<LinkedInSeenReceiptsData> = try await graphQL(
+            Query.seenReceipts,
+            variables: "(conversationUrn:\(Self.restli(conversationUrn)))",
+        )
+        return response.data.messengerSeenReceiptsByConversation.elements
+    }
+
     // MARK: Messaging writes
 
-    /// Sends text, quoting `replyTo` in full as the web composer does (`repliedMessageContent`).
-    func send(conversationUrn: String, text: String, replyTo: LinkedInMessage?) async throws -> LinkedInSentMessage {
+    /// Sends text with its mentions and an uploaded file or voice message, quoting `replyTo` in full as the web
+    /// composer does (`repliedMessageContent`).
+    func send(conversationUrn: String, text: String, mentions: [LinkedInMention] = [], attachment: LinkedInOutgoingMedia? = nil, replyTo: LinkedInMessage?) async throws -> LinkedInSentMessage {
         let mailbox = try await me().profileUrn
         var render: [[String: Any]] = []
+        if let attachment {
+            render.append(attachment.renderContent)
+        }
         if let replyTo {
             render.append(["repliedMessageContent": [
                 "originalSenderUrn": replyTo.sender.entityUrn,
@@ -166,7 +184,7 @@ public final class LinkedInClient: @unchecked Sendable {
         }
         let body: [String: Any] = [
             "message": [
-                "body": ["attributes": [] as [Any], "text": text],
+                "body": ["attributes": mentions.map(\.attribute), "text": text],
                 "renderContentUnions": render,
                 "conversationUrn": conversationUrn,
                 "originToken": UUID().uuidString.lowercased(),
@@ -191,10 +209,10 @@ public final class LinkedInClient: @unchecked Sendable {
         )
     }
 
-    func edit(messageUrn: String, text: String) async throws {
+    func edit(messageUrn: String, text: String, mentions: [LinkedInMention] = []) async throws {
         _ = try await send(
             "POST", "/voyager/api/voyagerMessagingDashMessengerMessages/\(Self.restli(messageUrn))",
-            body: ["patch": ["$set": ["body": ["attributes": [] as [Any], "text": text]]]],
+            body: ["patch": ["$set": ["body": ["attributes": mentions.map(\.attribute), "text": text]]]],
         )
     }
 
@@ -214,6 +232,92 @@ public final class LinkedInClient: @unchecked Sendable {
 
     func sendTyping(conversationUrn: String) async throws {
         _ = try await send("POST", "/voyager/api/voyagerMessagingDashMessengerConversations", query: "action=typing", body: ["conversationUrn": conversationUrn])
+    }
+
+    /// `MUTE` stops the conversation's notifications; `ACTIVE` turns them back on (the web client's Mute, observed
+    /// 2026-12-18).
+    func setMuted(conversationUrn: String, muted: Bool) async throws {
+        _ = try await send(
+            "POST", "/voyager/api/voyagerMessagingDashMessengerConversations/\(Self.restli(conversationUrn))",
+            body: ["patch": ["$set": ["notificationStatus": muted ? "MUTE" : "ACTIVE"]]],
+        )
+    }
+
+    /// Files the conversation under LinkedIn's archive, or takes it out (the web client's Archive, observed 2026-12-18).
+    func setArchived(conversationUrn: String, archived: Bool) async throws {
+        _ = try await send(
+            "POST", "/voyager/api/voyagerMessagingDashMessengerConversations",
+            query: "action=\(archived ? "addCategory" : "removeCategory")",
+            body: ["conversationUrns": [conversationUrn], "category": "ARCHIVE"],
+        )
+    }
+
+    // MARK: Media
+
+    /// What LinkedIn ingests a message's file as: the web composer's photo, video and file attachments, and the
+    /// apps' voice messages (`VOICE_MESSAGE`, whose asset a message sends as `audio`).
+    enum UploadKind: String {
+        case photo = "MESSAGING_PHOTO_ATTACHMENT"
+        case video = "MESSAGING_VIDEO_ATTACHMENT"
+        case file = "MESSAGING_FILE_ATTACHMENT"
+        case voice = "VOICE_MESSAGE"
+    }
+
+    /// The web composer refuses files over 20 MB.
+    static let maxUploadBytes = 20 * 1024 * 1024
+
+    /// Uploads a file and returns its asset urn, which a message then names: `voyagerVideoDashMediaUploadMetadata`
+    /// answers a single upload URL with headers to send with it, and a `PUT` of the bytes answers 201 (observed
+    /// 2026-12-18, `SINGLE` up to the 20 MB limit for every kind).
+    func upload(_ data: Data, filename: String, mimeType: String, kind: UploadKind) async throws -> String {
+        guard data.count <= Self.maxUploadBytes else { throw SourceError.serviceError("LinkedIn takes files up to 20 MB.") }
+        let response = try await send(
+            "POST", "/voyager/api/voyagerVideoDashMediaUploadMetadata", query: "action=upload",
+            body: ["mediaUploadType": kind.rawValue, "fileSize": data.count, "filename": filename],
+            contentType: "application/json; charset=UTF-8",
+        )
+        let metadata: LinkedInUploadMetadata
+        do {
+            metadata = try JSONDecoder().decode(LinkedInUploadMetadataResponse.self, from: response).value
+        } catch {
+            throw SourceError.invalidResponse
+        }
+        guard metadata.type == "SINGLE", let uploadURL = metadata.singleUploadUrl else {
+            throw SourceError.serviceError("LinkedIn asked for an upload this app doesn't make.")
+        }
+        var request = URLRequest(url: uploadURL)
+        request.httpMethod = "PUT"
+        request.httpShouldHandleCookies = false
+        for (name, value) in try Self.headers(credentials: credentials(), accept: "*/*") {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        for (name, value) in metadata.singleUploadHeaders ?? [:] {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        let (_, uploadResponse) = try await session.upload(for: request, from: data, delegate: LinkedInNoRedirects.shared)
+        let status = (uploadResponse as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(status) else { throw LinkedInError.http(status: status) }
+        return metadata.urn
+    }
+
+    /// A message's file from `www.linkedin.com/dms/…`, which needs the session; its MIME type when LinkedIn names it.
+    func download(_ url: URL) async throws -> (Data, String?) {
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        for (name, value) in try Self.headers(credentials: credentials(), accept: "*/*") {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let (data, response) = try await session.data(for: request, delegate: LinkedInNoRedirects.shared)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch status {
+        case 200 ..< 300:
+            return (data, response.mimeType)
+        case 300 ..< 400, 401:
+            throw SourceError.notConfigured
+        default:
+            throw LinkedInError.http(status: status)
+        }
     }
 
     // MARK: Realtime
@@ -293,7 +397,7 @@ public final class LinkedInClient: @unchecked Sendable {
     }
 
     /// `query` is already percent-encoded. A signed-out session redirects to the login page, which is not followed.
-    private func send(_ method: String, _ path: String, query: String? = nil, accept: String = "application/json", body: [String: Any]? = nil, credentials: LinkedInCredentials? = nil) async throws -> Data {
+    private func send(_ method: String, _ path: String, query: String? = nil, accept: String = "application/json", body: [String: Any]? = nil, contentType: String = "text/plain;charset=UTF-8", credentials: LinkedInCredentials? = nil) async throws -> Data {
         let credentials = try credentials ?? self.credentials()
         var components = URLComponents(url: Self.baseURL, resolvingAgainstBaseURL: false)!
         components.percentEncodedPath = path
@@ -306,7 +410,7 @@ public final class LinkedInClient: @unchecked Sendable {
         }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            request.setValue("text/plain;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await session.data(for: request, delegate: LinkedInNoRedirects.shared)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

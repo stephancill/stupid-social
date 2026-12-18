@@ -11,6 +11,8 @@ enum LinkedInLiveEvent {
     case conversation(LinkedInConversation)
     /// Someone started typing; LinkedIn's web client shows it for 5 s.
     case typing(conversationUrn: String, LinkedInParticipant)
+    /// Someone saw up to a message. It names the message, not its conversation.
+    case seen(LinkedInSeenReceipt)
 }
 
 /// Keeps LinkedIn's realtime stream (`/realtime/connect`, server-sent events) open while the app is in the
@@ -146,6 +148,8 @@ public final class LinkedInLiveFeed: LiveConnecting {
         case "typingIndicatorsTopic", "typingIndicatorsBroadcastTopic":
             guard let typing = try? decoder.decode(TypingEvent.self, from: resultData) else { return nil }
             return .event(.typing(conversationUrn: typing.conversation.entityUrn, typing.typingParticipant))
+        case "messageSeenReceiptsTopic", "messageSeenReceiptsBroadcastTopic":
+            return (try? decoder.decode(LinkedInSeenReceipt.self, from: resultData)).map { .event(.seen($0)) }
         default:
             return nil
         }
@@ -184,6 +188,8 @@ public final class LinkedInLiveFeed: LiveConnecting {
         guard let chatList else { return }
         switch update {
         case let .event(.conversation(conversation)):
+            // An archived row would be listed in the main list; the next load files it under the archive.
+            guard !conversation.isArchived else { return }
             Task {
                 guard let viewer = try? await client.me().profileUrn else { return }
                 chatList.updateChats([LinkedInClient.chatSummary(conversation, viewerUrn: viewer)], accountId: accountId)
@@ -210,7 +216,9 @@ public final class LinkedInLiveFeed: LiveConnecting {
             var rows: [ChatSummary] = []
             for urn in urns {
                 do {
-                    try await rows.append(LinkedInClient.chatSummary(client.conversation(urn: urn), viewerUrn: viewer))
+                    let conversation = try await client.conversation(urn: urn)
+                    guard !conversation.isArchived else { continue }
+                    rows.append(LinkedInClient.chatSummary(conversation, viewerUrn: viewer))
                 } catch {
                     logger.info("LinkedIn row refresh failed: \(error.localizedDescription, privacy: .public)")
                 }
