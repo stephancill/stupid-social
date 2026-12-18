@@ -525,6 +525,90 @@ final class TelegramTests: XCTestCase {
         XCTAssertEqual(TelegramClient.deletedMessageIds(in: channelDeleted, peer: dm), [])
     }
 
+    func testEditedMessageIdsComeFromTheirChat() {
+        let group = TelegramPeer(kind: .channel, id: 2_009_589_709, accessHash: 1)
+        let dm = TelegramPeer(kind: .user, id: 185_733_531, accessHash: 2)
+        let channelEdit = TLObject("updates", ["updates": .vector([.object(TLObject("updateEditChannelMessage", [
+            "message": .object(TLObject("message", ["id": .int(812), "peer_id": .object(TLObject("peerChannel", ["channel_id": .long(2_009_589_709)]))])),
+            "pts": .int(1), "pts_count": .int(1),
+        ]))])])
+        let dmEdit = TLObject("updateShort", ["update": .object(TLObject("updateEditMessage", [
+            "message": .object(TLObject("message", ["id": .int(41), "peer_id": .object(TLObject("peerUser", ["user_id": .long(185_733_531)]))])),
+            "pts": .int(1), "pts_count": .int(1),
+        ]))])
+
+        XCTAssertEqual(TelegramClient.editedMessageIds(in: channelEdit, peer: group), [812])
+        XCTAssertEqual(TelegramClient.editedMessageIds(in: channelEdit, peer: dm), [])
+        XCTAssertEqual(TelegramClient.editedMessageIds(in: dmEdit, peer: dm), [41])
+        XCTAssertEqual(TelegramClient.editedMessageIds(in: dmEdit, peer: group), [])
+    }
+
+    // MARK: Windows
+
+    private func historyPage(_ ids: [Int32], atOrAfterOffset: Int?) -> TelegramHistoryPage {
+        let messages = ids.map { TelegramMessage(id: $0, date: Date(), text: "", caption: "", senderId: nil, isOutgoing: true, replyToId: nil, isService: false) }
+        var page = TelegramHistoryPage(messages: messages, names: [:], avatars: [:], hasMore: false)
+        page.atOrAfterOffset = atOrAfterOffset
+        return page
+    }
+
+    /// Saved Messages pages from the probe's `history --offset-id N --add-offset -K --ids` (observed 2026-12-18).
+    func testWindowAroundAMessage() throws {
+        let ids: [Int32] = [1_761_515, 1_761_399, 1_761_024, 1_760_822, 1_760_819, 1_760_818, 1_760_817, 1_760_724, 1_760_723, 1_760_650]
+        let reachesNewest = try TelegramChatAdapter.windowPage(historyPage(ids, atOrAfterOffset: 5), offsetId: 1_760_819, newer: 5, limit: 10)
+        XCTAssertEqual(reachesNewest.records.count, 10)
+        XCTAssertEqual(reachesNewest.earlier, ChatCursor("1760650"))
+        XCTAssertNil(reachesNewest.later, "all 5 messages at or after it came")
+        let continues = try TelegramChatAdapter.windowPage(historyPage(ids, atOrAfterOffset: 8), offsetId: 1_760_819, newer: 5, limit: 10)
+        XCTAssertEqual(continues.later, ChatCursor("1761515"))
+    }
+
+    func testWindowNearTheNewestReachesIt() throws {
+        let page = try TelegramChatAdapter.windowPage(
+            historyPage([1_761_515, 1_761_399, 1_761_024, 1_760_822, 1_760_819, 1_760_818, 1_760_817], atOrAfterOffset: 2),
+            offsetId: 1_761_399, newer: 5, limit: 10,
+        )
+        XCTAssertNil(page.later)
+        XCTAssertEqual(page.earlier, ChatCursor("1760817"))
+        let atStart = try TelegramChatAdapter.windowPage(historyPage([20, 12, 11], atOrAfterOffset: 2), offsetId: 12, newer: 5, limit: 10)
+        XCTAssertNil(atStart.earlier, "fewer than 5 came before it, so the chat starts there")
+    }
+
+    func testWindowAfterACursor() throws {
+        let full = try TelegramChatAdapter.windowPage(historyPage([1_761_515, 1_761_399, 1_761_024, 1_760_822], atOrAfterOffset: 10), offsetId: 1_760_820, newer: 4, limit: 4)
+        XCTAssertEqual(full.earlier, ChatCursor("1760822"))
+        XCTAssertEqual(full.later, ChatCursor("1761515"))
+        let exact = try TelegramChatAdapter.windowPage(historyPage([1_761_515, 1_761_399, 1_761_024, 1_760_822], atOrAfterOffset: 4), offsetId: 1_760_820, newer: 4, limit: 4)
+        XCTAssertNil(exact.later, "Telegram counted no more than came")
+        let short = try TelegramChatAdapter.windowPage(historyPage([1_761_515, 1_761_399, 1_761_024, 1_760_822, 1_760_819], atOrAfterOffset: nil), offsetId: 1_760_819, newer: 10, limit: 10)
+        XCTAssertNil(short.later)
+    }
+
+    // MARK: Albums
+
+    func testAlbumsKeepFilesApartAndHoldTenAtMost() {
+        func file(_ name: String, _ mimeType: String, image: Bool = false) -> ChatAttachment {
+            ChatAttachment(data: Data(), mimeType: mimeType, filename: name, isImage: image)
+        }
+        let photos = (0 ..< 11).map { file("p\($0).jpg", "image/jpeg", image: true) }
+        let attachments = [file("a.pdf", "application/pdf")] + photos.prefix(5) + [file("v.mov", "video/quicktime")] + photos.suffix(6)
+        let groups = TelegramChatAdapter.albumGroups(attachments).map { $0.map(\.filename) }
+        XCTAssertEqual(groups, [
+            ["p0.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "v.mov", "p5.jpg", "p6.jpg", "p7.jpg", "p8.jpg"],
+            ["p9.jpg", "p10.jpg"],
+            ["a.pdf"],
+        ])
+    }
+
+    /// `messages.uploadMedia` answers as the probe's `send-album` saw (observed 2026-12-18).
+    func testUploadedMediaIsReferencedWithItsFileReference() {
+        let photo = TLObject("messageMediaPhoto", ["photo": .object(TLObject("photo", ["id": .long(5), "access_hash": .long(6), "file_reference": .bytes(Data([1, 2]))]))])
+        let document = TLObject("messageMediaDocument", ["document": .object(TLObject("document", ["id": .long(7), "access_hash": .long(8), "file_reference": .bytes(Data([3]))]))])
+        XCTAssertEqual(TelegramClient.inputMedia(referencing: photo), TLObject("inputMediaPhoto", ["id": .object(TLObject("inputPhoto", ["id": .long(5), "access_hash": .long(6), "file_reference": .bytes(Data([1, 2]))]))]))
+        XCTAssertEqual(TelegramClient.inputMedia(referencing: document)?["id"]?.object?.name, "inputDocument")
+        XCTAssertNil(TelegramClient.inputMedia(referencing: TLObject("messageMediaEmpty")))
+    }
+
     func testTypingUpdatesConcernOnlyTheirChat() {
         let group = TelegramPeer(kind: .channel, id: 2_009_589_709, accessHash: 1)
         let dm = TelegramPeer(kind: .user, id: 185_733_531, accessHash: 2)

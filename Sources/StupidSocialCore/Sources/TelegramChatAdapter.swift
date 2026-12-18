@@ -1,14 +1,15 @@
 import Foundation
 
-/// One Telegram chat: pages its history, refreshes when Telegram pushes an update on the open session (with a
-/// slow poll as a fallback), sends text, replies, photos, files and voice messages, reacts, and moves the read cursor as
+/// One Telegram chat: pages its history (and windows around a message or after one, for jumps), refreshes when
+/// Telegram pushes an update on the open session (with a slow poll as a fallback), sends text, replies, photos,
+/// videos, files, albums and voice messages, reacts, and moves the read cursor as
 /// messages are read. Media, avatars and link previews load lazily through `tgfile:` URLs. In groups it offers
 /// members to mention: `@username`, or for someone without one a name mention. Shows who is typing and shares
 /// the user's own typing. An album, which Telegram sends as one message per photo or video, shows as one message;
 /// custom emoji in text and reactions draw as their images, and voice messages play in the chat. The user's
 /// messages show as seen once Telegram's outbox read cursor passes them.
 @MainActor
-public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, ChatReactionSending, ChatUnseenReactions, ChatReadReceipts, ChatLiveUpdating, ChatReferenceResolving, ChatMentioning, ChatTyping, ChatCustomEmojis, ChatAudioPreviewing, ChatReactionChoices, ChatButtonPressing, ChatStickerSending, ChatVoiceSending, ChatForwarding, ChatMessageLinking, ChatMuting, ChatArchiving, ChatReadOnlyAccess {
+public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, ChatReactionSending, ChatUnseenReactions, ChatReadReceipts, ChatLiveUpdating, ChatReferenceResolving, ChatMentioning, ChatTyping, ChatCustomEmojis, ChatAudioPreviewing, ChatReactionChoices, ChatButtonPressing, ChatStickerSending, ChatVoiceSending, ChatForwarding, ChatMessageLinking, ChatMuting, ChatArchiving, ChatReadOnlyAccess, ChatWindowing, ChatAlbumSending, ChatVideoSending {
     public let network = ChatNetwork.telegram
     public let canReply = true
     public let acceptsAttachments = true
@@ -64,6 +65,9 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     /// a fetch, still checks its read position.
     private var dialogFetchedAt: Date?
     private var deleteObserver: UUID?
+    private var editObserver: UUID?
+    /// Messages Telegram said were edited since the last refresh; those older than its page load by id.
+    private var editedIds: Set<Int32> = []
     private var typingObserver: UUID?
     private var reconnectObserver: UUID?
     /// Who is typing, in the order they started, and when each indication lapses.
@@ -176,9 +180,40 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
             await resolveReferences(in: history)
             absorb(history)
             return try Self.page(history)
-        case .after, .around:
-            throw TelegramError.protocolViolation("no windows")
+        case let .after(cursor):
+            guard let newest = Int32(cursor.value) else { throw TelegramError.protocolViolation("bad cursor") }
+            let history = try await client.history(peer: peer, offsetId: newest + 1, newer: Self.pageSize, limit: Self.pageSize)
+            await resolveReferences(in: history)
+            absorb(history)
+            return try Self.windowPage(history, offsetId: newest + 1, newer: Self.pageSize, limit: Self.pageSize)
+        case let .around(messageId):
+            guard let id = Int32(messageId) else { throw TelegramError.protocolViolation("bad message id") }
+            let history = try await client.history(peer: peer, offsetId: id, newer: Self.pageSize / 2, limit: Self.pageSize)
+            // A deleted message leaves nothing to show around.
+            guard history.messages.contains(where: { $0.id == id }) else { return ChatPage(records: [], earlier: nil) }
+            await resolveReferences(in: history)
+            absorb(history)
+            return try Self.windowPage(history, offsetId: id, newer: Self.pageSize / 2, limit: Self.pageSize)
         }
+    }
+
+    /// As many as `history(peer:)` loads.
+    private static let pageSize = 40
+
+    /// A window from `TelegramClient.history(peer:offsetId:newer:limit:)`. Earlier history continues unless fewer
+    /// messages than asked for came before `offsetId`; later history unless fewer came at or after it, or Telegram
+    /// counted no more than came.
+    nonisolated static func windowPage(_ history: TelegramHistoryPage, offsetId: Int32, newer: Int, limit: Int) throws -> ChatPage {
+        let ids = history.messages.map(\.id)
+        let atOrAfter = ids.filter { $0 >= offsetId }
+        let before = ids.filter { $0 < offsetId }
+        let reachesStart = before.count < limit - newer
+        let reachesNewest = atOrAfter.count < newer || history.atOrAfterOffset.map { atOrAfter.count >= $0 } ?? false
+        return try ChatPage(
+            records: history.messages.map(record),
+            earlier: reachesStart ? nil : ids.min().map { ChatCursor(String($0)) },
+            later: reachesNewest ? nil : atOrAfter.max().map { ChatCursor(String($0)) },
+        )
     }
 
     public func cursor(before record: ChatRecord) -> ChatCursor? {
@@ -265,6 +300,9 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
         deleteObserver = await client.addDeleteObserver(peer: peer) { [weak self] ids in
             Task { @MainActor in try? self?.history?.delete(ids: ids.map(String.init)) }
         }
+        editObserver = await client.addEditObserver(peer: peer) { [weak self] ids in
+            Task { @MainActor in self?.editedIds.formUnion(ids) }
+        }
         typingObserver = await client.addTypingObserver(peer: peer) { [weak self] userId, isTyping in
             Task { @MainActor in self?.setTyping(userId: userId, isTyping: isTyping) }
         }
@@ -280,7 +318,7 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
 
     public func stopFollowing() {
         refreshTask?.cancel()
-        for id in [observer, statusObserver, reactionObserver, readOutboxObserver, readInboxObserver, deleteObserver, typingObserver, reconnectObserver].compactMap(\.self) {
+        for id in [observer, statusObserver, reactionObserver, readOutboxObserver, readInboxObserver, deleteObserver, editObserver, typingObserver, reconnectObserver].compactMap(\.self) {
             Task { [client] in await client.removeUpdateObserver(id) }
         }
         observer = nil
@@ -289,6 +327,8 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
         readOutboxObserver = nil
         readInboxObserver = nil
         deleteObserver = nil
+        editObserver = nil
+        editedIds = []
         typingObserver = nil
         reconnectObserver = nil
         typingUsers = []
@@ -314,11 +354,31 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     }
 
     private func refreshNewest() async {
-        guard let page = try? await client.history(peer: peer, limit: 30) else { return }
+        let edited = editedIds
+        editedIds = []
+        guard let page = try? await client.history(peer: peer, limit: 30) else {
+            editedIds.formUnion(edited)
+            return
+        }
         await resolveReferences(in: page)
         absorb(page)
         do {
             try history?.apply(newest: Self.page(page))
+        } catch {
+            onError?(error)
+        }
+        await refreshEdited(edited.subtracting(page.messages.map(\.id)))
+    }
+
+    /// Stored messages edited outside the newest page, such as an old post a channel's admin corrected; the update
+    /// that said so names them, and they load by id. Messages that aren't stored are left to load as they're reached.
+    private func refreshEdited(_ ids: Set<Int32>) async {
+        let stored = ids.filter { (try? history?.record(id: String($0))) != nil }.sorted()
+        guard !stored.isEmpty, let page = try? await client.messages(peer: peer, ids: stored) else { return }
+        await resolveReferences(in: page)
+        absorb(page)
+        do {
+            try history?.write(page.messages.map(Self.record))
         } catch {
             onError?(error)
         }
@@ -331,13 +391,12 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
         typingSentAt = nil
         let replyTo = message.replyToId.flatMap { Int32($0) }
         let (text, mentions) = Self.resolvingMentions(in: message.text, names: Dictionary(members.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }))
-        let id = if let attachment = message.attachment {
+        let id = if message.attachments.count > 1 {
+            try await sendAlbums(message.attachments, caption: text, mentions: mentions, italics: message.italics, links: message.links, replyTo: replyTo)
+        } else if let attachment = message.attachment {
             try await client.sendMedia(
                 peer: peer,
-                data: attachment.data,
-                mimeType: attachment.mimeType,
-                filename: attachment.filename,
-                isImage: attachment.isImage,
+                file: Self.outgoingFile(attachment),
                 caption: text,
                 mentions: mentions,
                 italics: message.italics,
@@ -356,6 +415,45 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
             scheduleRefresh()
         }
         return id.map(String.init)
+    }
+
+    /// A photo, a video (with what Telegram shows it by), or a file.
+    private static func outgoingFile(_ attachment: ChatAttachment) async throws -> TelegramOutgoingFile {
+        let isVideo = !attachment.isImage && attachment.mimeType.hasPrefix("video/")
+        let video = isVideo ? try await TelegramVideoInfo.read(attachment.data, mimeType: attachment.mimeType) : nil
+        return TelegramOutgoingFile(data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename, isImage: attachment.isImage, video: video)
+    }
+
+    /// Several attachments as Telegram's apps send them: photos and videos in albums, files in albums of their own,
+    /// 10 to an album (`albumGroups`). The caption and reply go with the first, whose first message's id it returns.
+    private func sendAlbums(_ attachments: [ChatAttachment], caption: String, mentions: [TelegramMention], italics: [NSRange], links: [ChatOutgoingLink], replyTo: Int32?) async throws -> Int32? {
+        var firstId: Int32?
+        for (index, group) in Self.albumGroups(attachments).enumerated() {
+            var files: [TelegramOutgoingFile] = []
+            for attachment in group {
+                try await files.append(Self.outgoingFile(attachment))
+            }
+            let isFirst = index == 0
+            let id = if files.count == 1 {
+                try await client.sendMedia(peer: peer, file: files[0], caption: isFirst ? caption : "", mentions: isFirst ? mentions : [], italics: isFirst ? italics : [], links: isFirst ? links : [], replyTo: isFirst ? replyTo : nil)
+            } else {
+                try await client.sendAlbum(peer: peer, files: files, caption: isFirst ? caption : "", mentions: isFirst ? mentions : [], italics: isFirst ? italics : [], links: isFirst ? links : [], replyTo: isFirst ? replyTo : nil)
+            }
+            firstId = firstId ?? id
+        }
+        return firstId
+    }
+
+    /// Telegram refuses an album mixing photos or videos with files (`MEDIA_INVALID`) and takes at most 10 to one
+    /// (probe `send-album`, observed 2026-12-18), so photos and videos go first, in order, then files, 10 at a time.
+    nonisolated static func albumGroups(_ attachments: [ChatAttachment]) -> [[ChatAttachment]] {
+        func isVisual(_ attachment: ChatAttachment) -> Bool {
+            attachment.isImage || attachment.mimeType.hasPrefix("video/")
+        }
+        func chunks(_ items: [ChatAttachment]) -> [[ChatAttachment]] {
+            stride(from: 0, to: items.count, by: 10).map { Array(items[$0 ..< min($0 + 10, items.count)]) }
+        }
+        return chunks(attachments.filter(isVisual)) + chunks(attachments.filter { !isVisual($0) })
     }
 
     // MARK: Stickers

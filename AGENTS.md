@@ -143,8 +143,8 @@ Sources/
       TelegramCrypto.swift          # BigUInt, AES-IGE, RSA_PAD, factorization, SRP
       TelegramMTProto.swift         # MTProto transport, auth key exchange, encrypted session actor
       TelegramClient.swift          # Telegram account: DCs, sign-in, dialogs, history, send, read, files, push
-      TelegramMedia.swift           # tgfile: URLs and their URLProtocol, media/avatar/reaction parsing (whole videos, voice, files)
-      TelegramChatAdapter.swift     # Telegram chat adapter: history, pushed updates, send, replies, media, albums, custom emoji, reactions, typing, read cursor
+      TelegramMedia.swift           # tgfile: URLs and their URLProtocol, media/avatar/reaction parsing (whole videos, voice, files); outgoing video metadata
+      TelegramChatAdapter.swift     # Telegram chat adapter: history, windows, pushed updates (edits of older messages), send, replies, media, videos, albums (sending too), custom emoji, reactions, typing, read cursor
       OggOpus.swift                 # Ogg Opus (RFC 7845) from a recording: Core Audio's Opus encoder, Ogg pages written here
       XChatThrift.swift             # Thrift binary protocol values and coder for X Chat events
       XChatCrypto.swift             # X Chat crypto: ECIES key unwrap, XSalsa20-Poly1305 secretbox, franking, signing

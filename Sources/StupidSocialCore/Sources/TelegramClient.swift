@@ -246,6 +246,27 @@ public struct TelegramHistoryPage: Sendable {
     /// Lowercased username → user id, for `@username` mentions of users in the response.
     public var usernames: [String: Int64] = [:]
     public let hasMore: Bool
+    /// For a window (`TelegramClient.history(peer:offsetId:newer:limit:)`): how many of the chat's messages are at or
+    /// after the window's offset, when Telegram says.
+    public var atOrAfterOffset: Int?
+}
+
+/// A photo, video or file the user sends.
+public struct TelegramOutgoingFile: Sendable {
+    public let data: Data
+    public let mimeType: String
+    public let filename: String
+    public let isImage: Bool
+    /// Set for a video, which sends as one rather than as a file.
+    public var video: TelegramVideoInfo?
+
+    public init(data: Data, mimeType: String, filename: String, isImage: Bool, video: TelegramVideoInfo? = nil) {
+        self.data = data
+        self.mimeType = mimeType
+        self.filename = filename
+        self.isImage = isImage
+        self.video = video
+    }
 }
 
 public struct TelegramDialogState: Sendable {
@@ -478,7 +499,7 @@ public actor TelegramClient: ChatListProvider {
     private func reopen(attempt: Int) async {
         reopening = nil
         guard keepsSessionOpen, stored.account != nil else { return }
-        if (try? await session()) == nil {
+        if await (try? session()) == nil {
             scheduleReopen(attempt: attempt + 1)
         }
     }
@@ -757,6 +778,36 @@ public actor TelegramClient: ChatListProvider {
             peer.kind != .channel ? update["messages"]?.vector?.compactMap(\.int) ?? [] : []
         case "updateDeleteChannelMessages":
             peer.kind == .channel && update["channel_id"]?.long == peer.id ? update["messages"]?.vector?.compactMap(\.int) ?? [] : []
+        default:
+            []
+        }
+    }
+
+    /// Calls `observer` with the ids of `peer`'s messages Telegram says were edited (`updateEditMessage`, and
+    /// `updateEditChannelMessage` in supergroups and channels), which may be older than the newest page.
+    public func addEditObserver(peer: TelegramPeer, _ observer: @escaping @Sendable ([Int32]) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = { update in
+            let ids = Self.editedMessageIds(in: update, peer: peer)
+            if !ids.isEmpty {
+                observer(ids)
+            }
+        }
+        return id
+    }
+
+    static func editedMessageIds(in update: TLObject, peer: TelegramPeer) -> [Int32] {
+        switch update.name {
+        case "updateShort":
+            update["update"]?.object.map { editedMessageIds(in: $0, peer: peer) } ?? []
+        case "updates", "updatesCombined":
+            update.objects("updates").flatMap { editedMessageIds(in: $0, peer: peer) }
+        case "updateEditMessage", "updateEditChannelMessage":
+            if let message = update["message"]?.object, message["peer_id"]?.object.map(peerKey) == peer.key, let id = message["id"]?.int {
+                [id]
+            } else {
+                []
+            }
         default:
             []
         }
@@ -1267,6 +1318,21 @@ public actor TelegramClient: ChatListProvider {
         return TelegramHistoryPage(messages: page.messages, names: page.names, avatars: page.avatars, usernames: page.usernames, hasMore: hasMore)
     }
 
+    /// A window of history: up to `newer` messages at or after `offsetId` (it included), then the rest of `limit`
+    /// before it, newest first. `messages.getHistory` with a negative `add_offset` returns exactly that, and the
+    /// slice's `offset_id_offset` counts the chat's messages at or after `offsetId` (probe `history --offset-id N
+    /// --add-offset -K --ids`, observed 2026-12-18).
+    public func history(peer: TelegramPeer, offsetId: Int32, newer: Int, limit: Int) async throws -> TelegramHistoryPage {
+        try requireAccount()
+        guard let result = try await invoke(TLObject("messages.getHistory", [
+            "peer": .object(peer.inputPeer), "offset_id": .int(offsetId), "offset_date": .int(0), "add_offset": .int(Int32(-newer)),
+            "limit": .int(Int32(limit)), "max_id": .int(0), "min_id": .int(0), "hash": .long(0),
+        ])).object else { throw TelegramError.protocolViolation("no history") }
+        var page = page(from: result, peer: peer)
+        page.atOrAfterOffset = result["offset_id_offset"]?.int.map(Int.init)
+        return page
+    }
+
     /// Specific messages, such as the ones replies quote that aren't loaded; missing ids are left out.
     public func messages(peer: TelegramPeer, ids: [Int32]) async throws -> TelegramHistoryPage {
         try requireAccount()
@@ -1650,19 +1716,77 @@ public actor TelegramClient: ChatListProvider {
         return nil
     }
 
-    /// Uploads a photo or file and sends it with `caption`, returning the new message's id (validated with the
-    /// probe's `send-photo`).
-    public func sendMedia(peer: TelegramPeer, data: Data, mimeType: String, filename: String, isImage: Bool, caption: String, mentions: [TelegramMention] = [], italics: [NSRange] = [], links: [ChatOutgoingLink] = [], replyTo: Int32?) async throws -> Int32? {
+    /// Uploads a photo, video or file and sends it with `caption`, returning the new message's id (validated with the
+    /// probe's `send-photo` and `send-video`).
+    public func sendMedia(peer: TelegramPeer, file: TelegramOutgoingFile, caption: String, mentions: [TelegramMention] = [], italics: [NSRange] = [], links: [ChatOutgoingLink] = [], replyTo: Int32?) async throws -> Int32? {
         try requireAccount()
-        let file = try await upload(data, filename: filename)
-        let media = isImage
-            ? TLObject("inputMediaUploadedPhoto", ["file": .object(file)])
-            : TLObject("inputMediaUploadedDocument", [
-                "file": .object(file),
-                "mime_type": .string(mimeType),
-                "attributes": .vector([.object(TLObject("documentAttributeFilename", ["file_name": .string(filename)]))]),
-            ])
-        return try await sendMedia(peer: peer, media: media, caption: caption, mentions: mentions, italics: italics, links: links, replyTo: replyTo)
+        return try await sendMedia(peer: peer, media: uploadedMedia(file), caption: caption, mentions: mentions, italics: italics, links: links, replyTo: replyTo)
+    }
+
+    /// Several photos and videos, or several files, as one album: each is uploaded and made into Telegram's copy
+    /// with `messages.uploadMedia`, then `messages.sendMultiMedia` sends them together with the caption on the first,
+    /// returning the first new message's id. Telegram refuses photos mixed with files (`MEDIA_INVALID`) and takes 10
+    /// at most (probe `send-album`, observed 2026-12-18), which the caller sees to.
+    public func sendAlbum(peer: TelegramPeer, files: [TelegramOutgoingFile], caption: String, mentions: [TelegramMention] = [], italics: [NSRange] = [], links: [ChatOutgoingLink] = [], replyTo: Int32?) async throws -> Int32? {
+        try requireAccount()
+        var items: [TLValue] = []
+        var randomIds: [Int64] = []
+        for (index, file) in files.enumerated() {
+            let uploaded = try await uploadedMedia(file)
+            guard let media = try await invoke(TLObject("messages.uploadMedia", ["peer": .object(peer.inputPeer), "media": .object(uploaded)])).object,
+                  let reference = Self.inputMedia(referencing: media)
+            else { throw TelegramError.protocolViolation("no uploaded media") }
+            let randomId = Int64.random(in: 1 ... .max)
+            randomIds.append(randomId)
+            var item = TLObject("inputSingleMedia", ["media": .object(reference), "random_id": .long(randomId), "message": .string(index == 0 ? caption : "")])
+            if index == 0, let entities = mentionEntities(mentions, italics: italics, links: links) {
+                item["entities"] = entities
+            }
+            items.append(.object(item))
+        }
+        var method = TLObject("messages.sendMultiMedia", ["peer": .object(peer.inputPeer), "multi_media": .vector(items)])
+        if let replyTo {
+            method["reply_to"] = .object(TLObject("inputReplyToMessage", ["reply_to_msg_id": .int(replyTo)]))
+        }
+        return try await Self.sentMessageId(invoke(method).object, randomId: randomIds.first ?? 0)
+    }
+
+    /// The `InputMedia` that names a photo or document `messages.uploadMedia` returned, with its file reference.
+    static func inputMedia(referencing media: TLObject) -> TLObject? {
+        switch media.name {
+        case "messageMediaPhoto":
+            guard let photo = media["photo"]?.object, let id = photo["id"], let hash = photo["access_hash"], let reference = photo["file_reference"] else { return nil }
+            return TLObject("inputMediaPhoto", ["id": .object(TLObject("inputPhoto", ["id": id, "access_hash": hash, "file_reference": reference]))])
+        case "messageMediaDocument":
+            guard let document = media["document"]?.object, let id = document["id"], let hash = document["access_hash"], let reference = document["file_reference"] else { return nil }
+            return TLObject("inputMediaDocument", ["id": .object(TLObject("inputDocument", ["id": id, "access_hash": hash, "file_reference": reference]))])
+        default:
+            return nil
+        }
+    }
+
+    /// Uploads the file and returns the `InputMedia` that sends it: a photo, a video document with its length, size
+    /// and thumbnail, or a file under its name.
+    private func uploadedMedia(_ file: TelegramOutgoingFile) async throws -> TLObject {
+        let uploaded = try await upload(file.data, filename: file.filename)
+        if file.isImage {
+            return TLObject("inputMediaUploadedPhoto", ["file": .object(uploaded)])
+        }
+        var attributes: [TLValue] = []
+        if let video = file.video {
+            var attribute = TLObject("documentAttributeVideo", ["duration": .double(video.duration), "w": .int(Int32(video.width)), "h": .int(Int32(video.height))])
+            // Only an MP4 is marked streamable, as Telegram's apps do; other clients download anything else first.
+            if file.mimeType == "video/mp4" {
+                attribute["supports_streaming"] = .bool(true)
+            }
+            attributes.append(.object(attribute))
+        }
+        attributes.append(.object(TLObject("documentAttributeFilename", ["file_name": .string(file.filename)])))
+        var media = TLObject("inputMediaUploadedDocument", ["file": .object(uploaded), "mime_type": .string(file.mimeType), "attributes": .vector(attributes)])
+        if let thumbnail = file.video?.thumbnail {
+            media["thumb"] = try await .object(upload(thumbnail, filename: "thumb.jpg"))
+        }
+        return media
     }
 
     /// Sends Ogg Opus audio as a voice message: a document with `documentAttributeAudio` marked voice, with its

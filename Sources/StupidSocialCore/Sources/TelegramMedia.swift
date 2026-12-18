@@ -1,5 +1,8 @@
+import AVFoundation
 import Foundation
+import ImageIO
 import StupidSocialPush
+import UniformTypeIdentifiers
 
 /// Rich content in a Telegram message, kept `Codable` for the chat snapshot; the chat maps it to `ChatEmbed`.
 public enum TelegramEmbed: Codable, Hashable, Sendable {
@@ -516,5 +519,40 @@ enum TelegramMediaParser {
         case "reactionCustomEmoji": reaction["document_id"]?.long.map(TelegramCustomEmoji.key(documentId:)) ?? "⭐️"
         default: "⭐️"
         }
+    }
+}
+
+/// What `documentAttributeVideo` and the upload's `thumb` need about a video the user sends: its length, its size as
+/// it plays (rotation applied) and a JPEG of its first frame. Telegram makes no thumbnail for a QuickTime video on its
+/// own, so it would show blank (probe `send-video`, observed 2026-12-18).
+public struct TelegramVideoInfo: Sendable, Equatable {
+    public let duration: Double
+    public let width: Int
+    public let height: Int
+    public let thumbnail: Data?
+
+    /// Reads a staged video's file, written to a temporary file for AVFoundation.
+    public static func read(_ data: Data, mimeType: String) async throws -> TelegramVideoInfo {
+        let url = FileManager.default.temporaryDirectory.appending(path: "telegram-video-\(UUID().uuidString).\(mimeType == "video/quicktime" ? "mov" : "mp4")")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration).seconds
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw TelegramError.protocolViolation("no video track") }
+        let (naturalSize, transform) = try await track.load(.naturalSize, .preferredTransform)
+        let size = naturalSize.applying(transform)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        // Telegram's thumbnails are at most 320 px on their longer side.
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        let thumbnail = try? await jpeg(generator.image(at: .zero).image)
+        return TelegramVideoInfo(duration: duration.isFinite ? duration : 0, width: Int(abs(size.width).rounded()), height: Int(abs(size.height).rounded()), thumbnail: thumbnail)
+    }
+
+    private static func jpeg(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 }
