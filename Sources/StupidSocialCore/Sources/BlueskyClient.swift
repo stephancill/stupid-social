@@ -183,7 +183,7 @@ public final class BlueskyClient: @unchecked Sendable {
         return BlueskyOAuthContext(pdsURL: pdsURL, authServerURL: protectedResource.authorizationServers.first ?? pdsURL)
     }
 
-    private func resolveHandle(_ handle: String) async throws -> String {
+    func resolveHandle(_ handle: String) async throws -> String {
         var components = URLComponents(url: Self.pdsURL.appending(path: "/xrpc/com.atproto.identity.resolveHandle"), resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "handle", value: handle)]
         let (data, response) = try await session.data(from: components.url!)

@@ -1,12 +1,12 @@
 import Foundation
 
-/// One Bluesky chat: pages its history, is polled for new messages (the chat service's event log isn't used),
-/// sends text, reacts, and moves the read position as messages are read. Bluesky chats have no replies or
-/// attachments.
+/// One Bluesky chat, one-to-one or a group: pages its history, is polled for new messages (the chat service's
+/// event log isn't used), sends text with link and mention facets and replies, shares posts again, reacts, and
+/// moves the read position as messages are read. Bluesky chats have no attachments.
 @MainActor
-public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMuting, ChatProfileLinking {
+public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMuting, ChatProfileLinking, ChatReferenceResolving, ChatReadOnlyAccess, ChatMembersListing, ChatForwarding {
     public let network = ChatNetwork.bluesky
-    public let canReply = false
+    public let canReply = true
     public let acceptsAttachments = false
     public let pollInterval: Duration? = .seconds(10)
     public var onChange: (() -> Void)?
@@ -22,6 +22,12 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
     private var members: [String: ChatUser] = [:]
     private var viewerDid: String?
     public private(set) var profileActor: NotificationActor?
+    /// Quoted messages older than the loaded ones, from the replies that carry them.
+    public private(set) var referencedMessages: [String: ChatMessage] = [:]
+    /// Replies to messages from before the viewer joined the group, which Bluesky doesn't show.
+    public private(set) var unavailableReferences: Set<String> = []
+    /// A group its owner locked: nobody can send.
+    public private(set) var isReadOnly = false
     /// Where the viewer has read up to, locally ahead of Bluesky while a mark is pending.
     private var readAt: Date?
     /// Whether the chat itself (members, read position) came from Bluesky this visit.
@@ -47,6 +53,7 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
         let subtitle: String
         let showsSenderNames: Bool
         let profileActor: NotificationActor?
+        let isReadOnly: Bool?
     }
 
     public func restore(state data: Data) {
@@ -55,6 +62,7 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
         viewerDid = state.viewerDid
         readAt = state.readAt
         profileActor = state.profileActor
+        isReadOnly = state.isReadOnly ?? false
         info = ChatInfo(title: state.title, subtitle: state.subtitle, showsSenderNames: state.showsSenderNames, titleIsMemberNames: true)
     }
 
@@ -62,7 +70,7 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
         try? JSONEncoder().encode(State(
             members: members, viewerDid: viewerDid, readAt: readAt,
             title: info.title, subtitle: info.subtitle, showsSenderNames: info.showsSenderNames,
-            profileActor: profileActor,
+            profileActor: profileActor, isReadOnly: isReadOnly,
         ))
     }
 
@@ -96,25 +104,34 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
         case .after, .around:
             throw SourceError.serviceError("Bluesky chats have no windows.")
         }
+        for profile in page.relatedProfiles ?? [] {
+            members[profile.did] = member(profile)
+        }
         return try ChatPage(records: page.messages.elements.map(Self.record), earlier: page.cursor.map(ChatCursor.init))
     }
 
     private func apply(convo: BlueskyConvo, viewerDid: String) {
         self.viewerDid = viewerDid
-        for member in convo.members {
-            members[member.did] = ChatUser(id: member.did, name: member.did == viewerDid ? "You" : member.name, avatarURL: member.avatar)
+        for profile in convo.members {
+            members[profile.did] = member(profile)
         }
+        isReadOnly = convo.isLocked
         let others = convo.others(viewerDid: viewerDid)
         info.title = convo.title(viewerDid: viewerDid)
         info.showsSenderNames = convo.isGroup(viewerDid: viewerDid)
         profileActor = info.showsSenderNames ? nil : others.first.map {
             NotificationActor(id: $0.did, network: .bluesky, username: $0.handle, displayName: $0.displayName, avatarURL: $0.avatar)
         }
-        info.subtitle = info.showsSenderNames ? "\(convo.members.count) members" : others.first?.handle.map { "@\($0)" } ?? ""
+        info.subtitle = info.showsSenderNames ? "\(convo.kind?.memberCount ?? convo.members.count) members" : others.first?.handle.map { "@\($0)" } ?? ""
+    }
+
+    private func member(_ profile: BlueskyChatMember) -> ChatUser {
+        ChatUser(id: profile.did, name: profile.did == viewerDid ? "You" : profile.name, avatarURL: profile.avatar)
     }
 
     public func send(_ message: ChatOutgoing) async throws -> String? {
-        let sent = try await client.sendMessage(convoId: convoId, text: message.text)
+        let facets = await client.facets(for: message.text)
+        let sent = try await client.sendMessage(convoId: convoId, text: message.text, facets: facets, replyTo: message.replyToId)
         try history?.write([Self.record(sent)])
         return sent.id
     }
@@ -127,7 +144,7 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
 
     public func markRead(upTo message: ChatMessage) -> (@MainActor () async throws -> Void)? {
         guard let shown = message.timestamp, shown > (readAt ?? .distantPast),
-              loaded.values.contains(where: { $0.sender.did != viewerDid && !$0.isDeleted && $0.sentAt > (readAt ?? .distantPast) && $0.sentAt <= shown })
+              loaded.values.contains(where: { $0.isFromOthers(viewerDid: viewerDid) && $0.sentAt > (readAt ?? .distantPast) && $0.sentAt <= shown })
         else { return nil }
         return { [weak self, client, convoId, messageId = message.id] in
             try await client.markConvoRead(convoId: convoId, messageId: messageId)
@@ -154,7 +171,33 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
                 }
                 .sorted { ($0.count, $0.emoji) > ($1.count, $1.emoji) }
         }
+        var referenced: [String: ChatMessage] = [:]
+        var unavailable: Set<String> = []
+        for message in sorted {
+            guard let reply = message.replyTo else { continue }
+            guard let id = reply.id else {
+                unavailable.insert(Self.unavailableReplyId(message.id))
+                continue
+            }
+            guard loaded[id] == nil, let sender = reply.sender else { continue }
+            referenced[id] = ChatMessage(
+                id: id,
+                sender: person(did: sender.did),
+                timestamp: reply.sentAt,
+                text: reply.isDeleted ? nil : reply.text.flatMap { $0.isEmpty ? nil : $0 },
+                embeds: reply.embed?.record.map { [postEmbed($0)] } ?? [],
+                isDeleted: reply.isDeleted,
+                isOwn: sender.did == viewerDid,
+            )
+        }
+        referencedMessages = referenced
+        unavailableReferences = unavailable
         return ChatRendering(messages: sorted.map(chatMessage), reactions: totals)
+    }
+
+    /// What a reply to a message from before the viewer joined quotes: Bluesky leaves out that message and its id.
+    private static func unavailableReplyId(_ messageId: String) -> String {
+        "before-joining:\(messageId)"
     }
 
     // MARK: Reactions
@@ -199,21 +242,28 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
     }
 
     private func chatMessage(_ message: BlueskyChatMessage) -> ChatMessage {
-        let isOwn = message.sender.did == viewerDid
+        guard let sender = message.sender, !message.isSystem else {
+            let text = message.data?.text { [self] did in did == viewerDid ? "You" : person(did: did).name } ?? "The group changed"
+            return ChatMessage(id: message.id, sender: ChatUser(id: "bluesky:system", name: "Bluesky", avatarURL: nil, isSystem: true), timestamp: message.sentAt, text: text, isOwn: false)
+        }
+        let isOwn = sender.did == viewerDid
         if message.isDeleted {
-            return ChatMessage(id: message.id, sender: person(did: message.sender.did), timestamp: message.sentAt, text: nil, isDeleted: true, isOwn: isOwn)
+            return ChatMessage(id: message.id, sender: person(did: sender.did), timestamp: message.sentAt, text: nil, isDeleted: true, isOwn: isOwn)
         }
         var embeds: [ChatEmbed] = []
         if let record = message.embed?.record {
             embeds.append(postEmbed(record))
         }
+        let text = message.text.flatMap { $0.isEmpty ? nil : $0 }
         return ChatMessage(
             id: message.id,
-            sender: person(did: message.sender.did),
+            sender: person(did: sender.did),
             timestamp: message.sentAt,
-            text: message.text.flatMap { $0.isEmpty ? nil : $0 },
+            text: text,
             embeds: embeds,
+            replyToId: message.replyTo.map { $0.id ?? Self.unavailableReplyId(message.id) },
             isOwn: isOwn,
+            mentions: text == nil ? [] : message.mentions.map { ChatMessageMention(range: $0.range, userId: $0.did) },
         )
     }
 
@@ -231,6 +281,53 @@ public final class BlueskyChatAdapter: ChatAdapter, ChatReactionSending, ChatMut
             imageURL: record.author?.avatar,
             link: record.postURL,
         )
+    }
+}
+
+// MARK: Forwarding
+
+/// A shared post, with what was written beside it, shared again into another of the account's chats: Bluesky
+/// doesn't mark forwarded messages, so only posts forward natively (keeping the post); other messages go as copies.
+private struct BlueskyForward: Codable {
+    let text: String
+    let uri: String
+    let cid: String
+}
+
+public extension BlueskyChatAdapter {
+    func forwardReference(for message: ChatMessage) -> String? {
+        guard let source = loaded[message.id], !source.isDeleted, let record = source.embed?.record,
+              record.type == "app.bsky.embed.record#viewRecord", let uri = record.uri, let cid = record.cid,
+              let data = try? JSONEncoder().encode(BlueskyForward(text: source.text ?? "", uri: uri, cid: cid))
+        else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func forward(reference: String) async throws -> String? {
+        let forward = try JSONDecoder().decode(BlueskyForward.self, from: Data(reference.utf8))
+        let facets = await client.facets(for: forward.text)
+        let sent = try await client.sendMessage(convoId: convoId, text: forward.text, facets: facets, post: (forward.uri, forward.cid))
+        try history?.write([Self.record(sent)])
+        return sent.id
+    }
+}
+
+// MARK: Members
+
+public extension BlueskyChatAdapter {
+    /// A group's members, its owner tagged; `nil` for a one-to-one chat.
+    func groupDetails() async -> (description: String?, members: [ChatMemberSummary])? {
+        guard info.showsSenderNames, let profiles = try? await client.convoMembers(convoId: convoId) else { return nil }
+        let members = profiles.map { profile in
+            ChatMemberSummary(
+                id: profile.did,
+                name: profile.name,
+                avatarURL: profile.avatar,
+                tags: profile.kind?.role == "owner" ? ["owner"] : [],
+                isYou: profile.did == viewerDid,
+            )
+        }
+        return (nil, members)
     }
 }
 

@@ -103,6 +103,86 @@ def load_simulator_credentials(account_id: str | None) -> Credentials:
     )
 
 
+SESSION_FILE = Path(__file__).resolve().parent.parent / "logs" / "bluesky-session.json"
+
+
+def credentials_from_json(value: dict[str, Any]) -> Credentials:
+    return Credentials(
+        access_token=value["accessToken"],
+        refresh_token=value["refreshToken"],
+        did=value["did"],
+        handle=value.get("handle"),
+        pds_url=value["pdsURL"].rstrip("/"),
+        auth_server_url=value["authServerURL"].rstrip("/"),
+        scope=value["scope"],
+        dpop_private_key=decode_base64(value["dpopPrivateKey"]),
+        expires_at=value.get("expiresAt"),
+        auth_nonce=value.get("authNonce"),
+        resource_nonce=value.get("resourceNonce"),
+    )
+
+
+def load_credentials(account_id: str | None, source: str) -> Credentials:
+    """`fallback`: the UserDefaults fallback item; `keychain`: the simulator keychain item (scripts/sim_keychain.py,
+    SIM_UDID picks the simulator), read only; `session`: logs/bluesky-session.json, which `refresh` writes."""
+    if source == "session":
+        if not SESSION_FILE.exists():
+            raise SystemExit(f"No {SESSION_FILE}; run `refresh --credentials keychain` first.")
+        return credentials_from_json(json.loads(SESSION_FILE.read_text()))
+    if source == "keychain":
+        import sim_keychain
+
+        return credentials_from_json(sim_keychain.load_credentials("bluesky", account_id))
+    return load_simulator_credentials(account_id)
+
+
+def refresh_session(credentials: Credentials) -> None:
+    """Refreshes the tokens and saves them to logs/bluesky-session.json (0600). The PDS rotates the refresh token,
+    so the session this was read from (such as the simulator's) can't refresh any more: sign in to Bluesky again
+    there, or copy the saved session into the app."""
+    endpoint = f"{credentials.auth_server_url}/oauth/token"
+    form = urllib.parse.urlencode(
+        {"grant_type": "refresh_token", "refresh_token": credentials.refresh_token, "client_id": CLIENT_ID}
+    ).encode()
+    nonce = credentials.auth_nonce
+    for _ in range(2):
+        proof = dpop_proof(method="POST", url=endpoint, raw_private_key=credentials.dpop_private_key, nonce=nonce, access_token=None)
+        req = urllib.request.Request(
+            endpoint,
+            method="POST",
+            data=form,
+            headers={"content-type": "application/x-www-form-urlencoded", "dpop": proof, "user-agent": USER_AGENT},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                token = json.loads(response.read())
+                nonce = response.headers.get("DPoP-Nonce") or nonce
+                break
+        except urllib.error.HTTPError as error:
+            fresh = error.headers.get("DPoP-Nonce")
+            body = error.read().decode(errors="replace")
+            if fresh and "use_dpop_nonce" in body and fresh != nonce:
+                nonce = fresh
+                continue
+            raise SystemExit(f"HTTP {error.code} refreshing: {json.loads(body).get('error') if body.startswith('{') else body[:200]}") from error
+    value = {
+        "accessToken": token["access_token"],
+        "refreshToken": token["refresh_token"],
+        "did": credentials.did,
+        "handle": credentials.handle,
+        "pdsURL": credentials.pds_url,
+        "authServerURL": credentials.auth_server_url,
+        "scope": token.get("scope", credentials.scope),
+        "dpopPrivateKey": base64.b64encode(credentials.dpop_private_key).decode(),
+        "expiresAt": time.time() + int(token.get("expires_in", 3600)),
+        "authNonce": nonce,
+    }
+    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SESSION_FILE.touch(mode=0o600)
+    SESSION_FILE.write_text(json.dumps(value))
+    print(f"Refreshed; saved to {SESSION_FILE} (expires in {token.get('expires_in')} s)")
+
+
 def private_key(raw: bytes) -> EllipticCurvePrivateKey:
     return ec.derive_private_key(int.from_bytes(raw, "big"), ec.SECP256R1())
 
@@ -306,7 +386,8 @@ def summarize_convos(value: dict[str, Any], viewer: str) -> None:
         print(
             f"- {convo.get('id')} with {', '.join(others)} status={convo.get('status')} muted={convo.get('muted')} "
             f"unread={convo.get('unreadCount')} last={last.get('$type', '-').split('#')[-1]} at {last.get('sentAt')} "
-            f"from_viewer={last.get('sender', {}).get('did') == viewer}"
+            f"from_viewer={last.get('sender', {}).get('did') == viewer} "
+            f"kind={(convo.get('kind') or {}).get('$type', '-').split('#')[-1]} members={len(convo.get('members', []))}"
         )
 
 
@@ -319,7 +400,27 @@ def summarize_messages(value: dict[str, Any], viewer: str, show_text: bool) -> N
         reactions = [r.get("value") for r in message.get("reactions") or []]
         embed = (message.get("embed") or {}).get("$type")
         text = repr(message.get("text", "")[:80]) if show_text and own else f"<{len(message.get('text', ''))} chars>"
-        print(f"- {message.get('id')} {kind} own={own} at {message.get('sentAt')} reactions={reactions} embed={embed} facets={len(message.get('facets') or [])} {text}")
+        reply = message.get("replyTo") or {}
+        reply_desc = f" reply_to={reply.get('$type', '?').split('#')[-1]}:{reply.get('id')}" if reply else ""
+        data = (message.get("data") or {}).get("$type")
+        data_desc = f" data={data.split('#')[-1]}" if data else ""
+        facet_types = sorted({f.get("$type", "?").split("#")[-1] for facet in message.get("facets") or [] for f in facet.get("features", [])})
+        print(f"- {message.get('id')} {kind} own={own} at {message.get('sentAt')} reactions={reactions} embed={embed} facets={facet_types}{reply_desc}{data_desc} {text}")
+    related = value.get("relatedProfiles")
+    print(f"relatedProfiles: {len(related) if related is not None else 'absent'}")
+
+
+def link_facets(text: str) -> list[dict[str, Any]]:
+    """`app.bsky.richtext.facet#link` for each http(s) URL, by UTF-8 byte offsets."""
+    facets = []
+    for match in re.finditer(r"https?://[^\s]+", text):
+        url = match.group(0).rstrip(".,;:!?)")
+        start = len(text[: match.start()].encode())
+        facets.append({
+            "index": {"byteStart": start, "byteEnd": start + len(url.encode())},
+            "features": [{"$type": "app.bsky.richtext.facet#link", "uri": url}],
+        })
+    return facets
 
 
 PUBLIC_APPVIEW = "https://public.api.bsky.app/xrpc"
@@ -363,9 +464,20 @@ def main() -> None:
         choices=[
             "notifications", "load-notifications", "post-thread", "profile", "token-nonce",
             "convos", "convo", "messages", "send", "mark-read", "react", "unreact", "mute", "unmute",
-            "post-preview",
+            "post-preview", "refresh", "members", "log",
         ],
     )
+    parser.add_argument(
+        "--credentials",
+        choices=["fallback", "keychain", "session"],
+        default="fallback",
+        help="Where the session comes from: the UserDefaults fallback, the simulator keychain (read only), or "
+        "logs/bluesky-session.json from `refresh`.",
+    )
+    parser.add_argument("--reply-to", help="send: the id of the message to reply to (chat.bsky.convo.defs#replyRef).")
+    parser.add_argument("--embed-uri", help="send: an at:// post URI to share (app.bsky.embed.record); needs --embed-cid.")
+    parser.add_argument("--embed-cid", help="send: the shared post's CID.")
+    parser.add_argument("--facets", action="store_true", help="send: add link facets for URLs in --text, as bsky.app does.")
     parser.add_argument("--url", help="post-preview: a bsky.app post link, /profile/<handle or did>/post/<rkey>.")
     parser.add_argument("--account-id", help="The app's account id (bluesky-<uuid>) when several are signed in.")
     parser.add_argument("--output", type=Path, help="Write raw JSON response to this path.")
@@ -400,8 +512,25 @@ def main() -> None:
         post_preview(args.url, args.output)
         return
 
-    credentials = load_simulator_credentials(args.account_id)
+    credentials = load_credentials(args.account_id, args.credentials)
     viewer = credentials.did
+
+    if args.command == "refresh":
+        refresh_session(credentials)
+        return
+
+    if args.command == "log":
+        query = {"cursor": args.cursor} if args.cursor else None
+        value = chat(credentials, "GET", "chat.bsky.convo.getLog", query=query)
+        if not args.summary:
+            write_output(value, args.output)
+            return
+        logs = value.get("logs", [])
+        print(f"logs: {len(logs)} cursor={value.get('cursor')}")
+        for entry in logs[-30:]:
+            message = entry.get("message") or {}
+            print(f"- {entry.get('$type', '?').split('#')[-1]} convo={entry.get('convoId')} rev={entry.get('rev')} message={message.get('id')}")
+        return
 
     if args.command == "convos":
         query = {"limit": str(args.limit)}
@@ -413,12 +542,25 @@ def main() -> None:
         summarize_convos(value, viewer) if args.summary else write_output(value, args.output)
         return
 
-    if args.command in {"convo", "messages", "send", "mark-read", "react", "unreact", "mute", "unmute"}:
+    if args.command in {"convo", "messages", "members", "send", "mark-read", "react", "unreact", "mute", "unmute"}:
         if not args.convo:
             raise SystemExit("Pass --convo.")
         convo = chat(credentials, "GET", "chat.bsky.convo.getConvo", query={"convoId": args.convo})["convo"]
         if args.command == "convo":
             summarize_convos({"convos": [convo]}, viewer) if args.summary else write_output(convo, args.output)
+            return
+        if args.command == "members":
+            query = {"convoId": args.convo, "limit": str(args.limit)}
+            if args.cursor:
+                query["cursor"] = args.cursor
+            value = chat(credentials, "GET", "chat.bsky.convo.getConvoMembers", query=query)
+            if not args.summary:
+                write_output(value, args.output)
+                return
+            print(f"members: {len(value.get('members', []))} cursor={'yes' if value.get('cursor') else 'no'}")
+            for member in value.get("members", []):
+                kind = member.get("kind") or {}
+                print(f"- {member.get('did')} viewer={member.get('did') == viewer} kind={kind.get('$type', '-').split('#')[-1]} role={kind.get('role')}")
             return
         if args.command == "messages":
             query = {"convoId": args.convo, "limit": str(args.limit)}
@@ -434,7 +576,16 @@ def main() -> None:
         if args.command == "send":
             if not args.text:
                 raise SystemExit("Pass --text.")
-            value = chat(credentials, "POST", "chat.bsky.convo.sendMessage", body={"convoId": args.convo, "message": {"text": args.text}})
+            message: dict[str, Any] = {"text": args.text}
+            if args.reply_to:
+                message["replyTo"] = {"messageId": args.reply_to}
+            if args.embed_uri:
+                if not args.embed_cid:
+                    raise SystemExit("Pass --embed-cid with --embed-uri.")
+                message["embed"] = {"$type": "app.bsky.embed.record", "record": {"uri": args.embed_uri, "cid": args.embed_cid}}
+            if args.facets:
+                message["facets"] = link_facets(args.text)
+            value = chat(credentials, "POST", "chat.bsky.convo.sendMessage", body={"convoId": args.convo, "message": message})
         elif args.command in {"mute", "unmute"}:
             name = "chat.bsky.convo.muteConvo" if args.command == "mute" else "chat.bsky.convo.unmuteConvo"
             value = chat(credentials, "POST", name, body={"convoId": args.convo})
