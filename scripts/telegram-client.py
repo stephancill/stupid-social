@@ -16,7 +16,8 @@ Commands:
   password                    auth.checkPassword (SRP) with TELEGRAM_USER_PASSWORD (environment or .env.local) or a prompt
   me                          the signed-in user
   dialogs [--limit N] [--archived]   messages.getDialogs, newest first; --archived for the Archive folder
-  history --peer user:1 [--limit N] [--offset-id N]
+  history --peer user:1 [--limit N] [--offset-id N] [--add-offset -K] [--ids]   --add-offset -K includes the K messages
+                              at and after --offset-id (a window); --ids prints only ids, count and offset_id_offset
   receipts [--limit N]        per dialog: read_outbox_max_id and whether the newest own message is at or before it (no names or text)
   members --peer channel:1 [--limit N]   a group's members: channels.getParticipants (supergroups) or messages.getFullChat (basic groups)
   send --peer user:1 --text "hi" [--reply-to N]
@@ -39,6 +40,11 @@ Commands:
   send-voice --peer K --file F.ogg --duration S [--levels 0,31,...]   a voice message: an Ogg Opus document with
                               documentAttributeAudio (voice, duration, 5-bit waveform); only to self (Saved Messages)
                               or a chat the user named for testing
+  send-video --peer K --file F.mp4|F.mov [--thumb J.jpg] [--caption T]   a video document (documentAttributeVideo
+                              from ffprobe), printed with the thumbnails Telegram made; only to self or a chat the user
+                              named for testing
+  send-album --peer K --file F [--file F …] [--caption T] [--reply-to N]   messages.uploadMedia per file, then
+                              messages.sendMultiMedia; only to self or a chat the user named for testing
   react --peer K --msg-id N [--emoji E]        messages.sendReaction; no emoji removes yours
   buttons --peer K [--limit N]  the inline keyboards (replyInlineMarkup) in a chat's history: each button's
                               constructor, label and data or URL, without message text
@@ -1200,6 +1206,60 @@ def sticker_formats(documents: list[dict]) -> dict:
     return counts
 
 
+def upload_file(client: "Client", data: bytes, name: str) -> dict:
+    """upload.saveFilePart in 512 KB parts (saveBigFilePart over 10 MB), returning the InputFile."""
+    file_id = secrets.randbits(63)
+    part_size = 512 * 1024
+    parts = [data[i : i + part_size] for i in range(0, len(data), part_size)]
+    big = len(data) > 10 * 1024 * 1024
+    for index, part in enumerate(parts):
+        method = {"_": "upload.saveBigFilePart", "file_id": file_id, "file_part": index, "file_total_parts": len(parts), "bytes": part} if big else {"_": "upload.saveFilePart", "file_id": file_id, "file_part": index, "bytes": part}
+        assert client.call(method) is True
+    if big:
+        return {"_": "inputFileBig", "id": file_id, "parts": len(parts), "name": name}
+    return {"_": "inputFile", "id": file_id, "parts": len(parts), "name": name, "md5_checksum": ""}
+
+
+def video_media(client: "Client", path: pathlib.Path, thumb: str | None) -> dict:
+    """inputMediaUploadedDocument for an MP4 or QuickTime video, with documentAttributeVideo from ffprobe."""
+    import subprocess
+
+    probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", str(path)]))
+    stream = probe["streams"][0]
+    attributes = [
+        {"_": "documentAttributeVideo", "supports_streaming": True, "duration": float(probe["format"]["duration"]), "w": stream["width"], "h": stream["height"]},
+        {"_": "documentAttributeFilename", "file_name": path.name},
+    ]
+    media = {"_": "inputMediaUploadedDocument", "file": upload_file(client, path.read_bytes(), path.name), "mime_type": "video/quicktime" if path.suffix.lower() == ".mov" else "video/mp4", "attributes": attributes}
+    if thumb:
+        media["thumb"] = upload_file(client, pathlib.Path(thumb).read_bytes(), "thumb.jpg")
+    return media
+
+
+def sent_media_summary(result: dict) -> None:
+    """The new messages' ids, album grouping, media and video attributes and thumbnails (no text)."""
+    for update in result.get("updates", []):
+        message = update.get("message")
+        if not isinstance(message, dict):
+            if update["_"] == "updateMessageID":
+                print("updateMessageID", update["id"])
+            continue
+        media = message.get("media") or {}
+        document = media.get("document") or {}
+        photo = media.get("photo") or {}
+        print(json.dumps({
+            "update": update["_"],
+            "id": message["id"],
+            "grouped_id": message.get("grouped_id"),
+            "has_caption": bool(message.get("message")),
+            "media": media.get("_"),
+            "mime_type": document.get("mime_type"),
+            "attributes": [{k: v for k, v in a.items() if k not in ("flags",)} for a in document.get("attributes", [])],
+            "thumbs": [t.get("type") for t in document.get("thumbs") or []] + [t.get("type") for t in document.get("video_thumbs") or []],
+            "photo_sizes": [t.get("type") for t in photo.get("sizes") or []],
+        }, indent=1, default=str))
+
+
 def pack_waveform(levels: list[int]) -> bytes:
     """5-bit levels packed least significant bit first, as documentAttributeAudio.waveform carries them."""
     packed = bytearray((len(levels) * 5 + 7) // 8)
@@ -1239,6 +1299,8 @@ def main():
     history.add_argument("--peer", required=True)
     history.add_argument("--limit", type=int, default=20)
     history.add_argument("--offset-id", type=int, default=0)
+    history.add_argument("--add-offset", type=int, default=0, help="negative to include messages at and after --offset-id, as windows around or after a message do")
+    history.add_argument("--ids", action="store_true", help="only the page's ids, count and offset_id_offset (no text)")
     history.add_argument("--json", action="store_true")
     send = sub.add_parser("send")
     send.add_argument("--peer", required=True)
@@ -1293,6 +1355,16 @@ def main():
     forwards = sub.add_parser("forwards", help="messageFwdHeader fields on received forwards, without names or text")
     forwards.add_argument("--dialogs", type=int, default=30)
     forwards.add_argument("--limit", type=int, default=100)
+    send_album = sub.add_parser("send-album", help="messages.uploadMedia per file, then messages.sendMultiMedia: photos and videos (or files) as one album; only to self or a chat the user named for testing")
+    send_album.add_argument("--peer", required=True)
+    send_album.add_argument("--file", action="append", required=True, help="a .jpg/.png (photo), .mp4/.mov (video) or other file; repeat, 10 at most")
+    send_album.add_argument("--caption", default="", help="on the first item")
+    send_album.add_argument("--reply-to", type=int)
+    send_video = sub.add_parser("send-video", help="messages.sendMedia with an uploaded video document; only to self or a chat the user named for testing")
+    send_video.add_argument("--peer", required=True)
+    send_video.add_argument("--file", required=True)
+    send_video.add_argument("--thumb", help="a JPEG thumbnail to upload with it (320 px at most)")
+    send_video.add_argument("--caption", default="")
     send_voice = sub.add_parser("send-voice")
     send_voice.add_argument("--peer", required=True)
     send_voice.add_argument("--file", required=True)
@@ -1442,8 +1514,13 @@ def main():
         for peer in ("inputNotifyUsers", "inputNotifyChats", "inputNotifyBroadcasts"):
             print(f"{peer:<22} mute_until={client.call({'_': 'account.getNotifySettings', 'peer': {'_': peer}}).get('mute_until', 0)}")
     elif args.command == "history":
-        result = client.call({"_": "messages.getHistory", "peer": client.input_peer(args.peer), "offset_id": args.offset_id, "offset_date": 0, "add_offset": 0, "limit": args.limit, "max_id": 0, "min_id": 0, "hash": 0})
+        result = client.call({"_": "messages.getHistory", "peer": client.input_peer(args.peer), "offset_id": args.offset_id, "offset_date": 0, "add_offset": args.add_offset, "limit": args.limit, "max_id": 0, "min_id": 0, "hash": 0})
         client.remember_peers(result["users"], result["chats"])
+        if args.ids:
+            ids = [m["id"] for m in result["messages"]]
+            print(f"{result['_']} count={result.get('count', len(ids))} offset_id_offset={result.get('offset_id_offset')} returned={len(ids)}")
+            print("ids (newest first):", ids)
+            return
         if args.json:
             print(json.dumps(to_json(result), indent=1, ensure_ascii=False))
             return
@@ -1858,6 +1935,38 @@ def main():
                 entry["chats"].add(key.split(":")[0])
         for kind, entry in sorted(kinds.items()):
             print(f"{kind}: {entry['count']} ({entry['named']} named in the response) in {sorted(entry['chats'])} chats, fields {sorted(entry['fields'])}")
+    elif args.command == "send-video":
+        media = video_media(client, pathlib.Path(args.file), args.thumb)
+        result = client.call({"_": "messages.sendMedia", "peer": client.input_peer(args.peer), "media": media, "message": args.caption, "random_id": secrets.randbits(63)})
+        sent_media_summary(result)
+    elif args.command == "send-album":
+        peer = client.input_peer(args.peer)
+        items = []
+        for index, name in enumerate(args.file):
+            path = pathlib.Path(name)
+            suffix = path.suffix.lower()
+            if suffix in (".jpg", ".jpeg", ".png"):
+                uploaded = {"_": "inputMediaUploadedPhoto", "file": upload_file(client, path.read_bytes(), path.name)}
+            elif suffix in (".mp4", ".mov"):
+                uploaded = video_media(client, path, None)
+            else:
+                uploaded = {"_": "inputMediaUploadedDocument", "file": upload_file(client, path.read_bytes(), path.name), "mime_type": "application/octet-stream", "attributes": [{"_": "documentAttributeFilename", "file_name": path.name}]}
+            # The uploaded media, as the album references it: a photo or document with its file reference.
+            media = client.call({"_": "messages.uploadMedia", "peer": peer, "media": uploaded})
+            print(f"uploadMedia {index}: {media['_']}")
+            if media["_"] == "messageMediaPhoto":
+                photo = media["photo"]
+                reference = {"_": "inputMediaPhoto", "id": {"_": "inputPhoto", "id": photo["id"], "access_hash": photo["access_hash"], "file_reference": photo["file_reference"]}}
+            else:
+                document = media["document"]
+                reference = {"_": "inputMediaDocument", "id": {"_": "inputDocument", "id": document["id"], "access_hash": document["access_hash"], "file_reference": document["file_reference"]}}
+            items.append({"_": "inputSingleMedia", "media": reference, "random_id": secrets.randbits(63), "message": args.caption if index == 0 else ""})
+        method = {"_": "messages.sendMultiMedia", "peer": peer, "multi_media": items}
+        if args.reply_to:
+            method["reply_to"] = {"_": "inputReplyToMessage", "reply_to_msg_id": args.reply_to}
+        result = client.call(method)
+        print(result["_"], [u["_"] for u in result.get("updates", [])])
+        sent_media_summary(result)
     elif args.command == "send-voice":
         data = pathlib.Path(args.file).read_bytes()
         file_id = secrets.randbits(63)
