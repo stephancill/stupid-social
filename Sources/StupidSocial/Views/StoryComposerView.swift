@@ -107,7 +107,7 @@ struct StoryComposerView: View {
                             .zIndex(3)
                     }
 
-                    if imageLayers.isEmpty, !hasComposerElements {
+                    if captions.isEmpty, !hasComposerElements {
                         emptyCanvas
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .contentShape(Rectangle())
@@ -134,7 +134,8 @@ struct StoryComposerView: View {
                             textBackground: $caption.textBackground,
                             fontStyle: $caption.fontStyle,
                             textColor: $caption.textColor,
-                            selectAllOnFocus: $caption.selectAllOnFocus,
+                            isPlaceholder: caption.isPlaceholder,
+                            mentions: caption.mentions,
                             maxTextWidth: min(proxy.size.width - 88, 420),
                             onDragEnded: { id, shouldDelete in
                                 if shouldDelete {
@@ -147,6 +148,7 @@ struct StoryComposerView: View {
                             onTextChange: { id, text in
                                 guard let index = captions.firstIndex(where: { $0.id == id }) else { return }
                                 captions[index].text = text
+                                captions[index].isPlaceholder = false
                                 updateMentionQuery(for: captions[index])
                             },
                             onSelectionChange: { id, cursorOffset in
@@ -248,6 +250,12 @@ struct StoryComposerView: View {
                 }
             }
         }
+        .onChange(of: focusedCaptionID) { previous, _ in
+            // A caption left with nothing in it can't be seen or tapped again.
+            if let caption = captions.first(where: { $0.id == previous }), caption.isBlank {
+                removeCaption(caption.id)
+            }
+        }
         .task(id: selectedPhotos) {
             await addSelectedPhotos()
         }
@@ -289,7 +297,7 @@ struct StoryComposerView: View {
     }
 
     private var hasComposerElements: Bool {
-        !imageLayers.isEmpty || !captions.isEmpty || background != .default
+        !imageLayers.isEmpty || captions.contains { !$0.isBlank } || background != .default
     }
 
     private var errorBinding: Binding<Bool> {
@@ -317,10 +325,6 @@ struct StoryComposerView: View {
                 }
             },
         )
-    }
-
-    private func textDisplay(_ caption: StoryCaption) -> String {
-        caption.text.isEmpty ? "Text" : caption.text
     }
 
     /// Adds the picked photos above the current layers, then clears the selection so the picker starts empty next time.
@@ -654,22 +658,21 @@ struct StoryComposerView: View {
                         offset: CGSize(width: layer.offset.width * xScale, height: layer.offset.height * yScale),
                     )
                 }
-                for caption in captions {
+                for caption in captions where !caption.isBlank {
                     drawCaption(caption, in: outputSize)
                 }
             }
         }
 
         /// Each mention's box where its "@username" is drawn in the posted story, as fractions of it, measured with
-        /// the caption's own layout. Instagram keeps the box and makes it the mention's tap area (in its app and as the
-        /// underline here); estimated from the whole caption's centre and length, it missed the name.
+        /// the caption's own layout. Instagram keeps the box and makes it the mention's tap area (in its app and in
+        /// the viewer here); estimated from the whole caption's centre and length, it missed the name.
         func mentionPlacements() -> [InstagramStoryMentionPlacement] {
             let outputSize = Self.storyOutputSize
             return captions.flatMap { caption in
                 let layout = captionLayout(caption, in: outputSize)
                 return caption.mentions.compactMap { mention -> InstagramStoryMentionPlacement? in
-                    let range = (layout.text as NSString).range(of: "@\(mention.username)", options: .caseInsensitive)
-                    guard range.location != NSNotFound else { return nil }
+                    guard let range = mention.range(in: layout.text) else { return nil }
                     let storage = NSTextStorage(string: layout.text, attributes: layout.attributes)
                     let manager = NSLayoutManager()
                     let container = NSTextContainer(size: CGSize(width: layout.textRect.width, height: .greatestFiniteMagnitude))
@@ -706,7 +709,7 @@ struct StoryComposerView: View {
             let textScale = min(xScale, yScale)
             let maxTextWidth = min(canvasSize.width - 88, 420) * xScale
 
-            let displayText = textDisplay(caption)
+            let displayText = caption.text
             let scaledText = textScale * caption.scale
             let font = caption.fontStyle.uiFont(size: 34 * scaledText)
             let horizontalInset = 18 * scaledText
@@ -746,7 +749,12 @@ struct StoryComposerView: View {
             let layout = captionLayout(caption, in: outputSize)
             caption.textBackground.uiColor.setFill()
             UIBezierPath(roundedRect: layout.backgroundRect, cornerRadius: layout.cornerRadius).fill()
-            (layout.text as NSString).draw(with: layout.textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: layout.attributes, context: nil)
+            // Underlined in the image, as Instagram's app posts mentions; viewers only add the tap area.
+            let text = NSMutableAttributedString(string: layout.text, attributes: layout.attributes)
+            for range in caption.mentions.compactMap({ $0.range(in: layout.text) }) {
+                text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            }
+            text.draw(with: layout.textRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
         }
     }
 
@@ -1010,13 +1018,24 @@ private struct StoryCaption: Identifiable, Equatable {
     var fontStyle = StoryTextFont.bold
     var textColor = StoryTextColor.white
     var mentions: [StoryCaptionMention] = []
-    var selectAllOnFocus = true
+    /// Still the text a new caption starts with, which editing selects so typing replaces it.
+    var isPlaceholder = true
     var cursorOffset: Int?
+
+    var isBlank: Bool {
+        text.allSatisfy(\.isWhitespace)
+    }
 }
 
 private struct StoryCaptionMention: Equatable {
     let userId: String
     let username: String
+
+    /// Where "@username" is in a caption's text, if it's still there.
+    func range(in text: String) -> NSRange? {
+        let range = (text as NSString).range(of: "@\(username)", options: .caseInsensitive)
+        return range.location == NSNotFound ? nil : range
+    }
 }
 
 private struct MentionQuery: Equatable {
@@ -1326,7 +1345,8 @@ private struct BackgroundToolbarIcon: View {
         @Binding var textBackground: StoryTextBackground
         @Binding var fontStyle: StoryTextFont
         @Binding var textColor: StoryTextColor
-        @Binding var selectAllOnFocus: Bool
+        let isPlaceholder: Bool
+        let mentions: [StoryCaptionMention]
         let maxTextWidth: CGFloat
         let onDragEnded: (UUID, Bool) -> Void
         let onTrashVisibilityChange: (Bool) -> Void
@@ -1410,17 +1430,15 @@ private struct BackgroundToolbarIcon: View {
                 onSelectionChange(id, cursorOffset)
             }
 
-            let displayText = text.isEmpty ? "Text" : text
-            if view.textView.text != displayText {
-                view.textView.text = displayText
+            context.coordinator.isPlaceholder = isPlaceholder
+
+            if view.textView.text != text {
+                view.textView.text = text
             }
+            view.underline(mentions.compactMap { $0.range(in: text) })
 
             if isFocused, !view.textView.isFirstResponder {
                 view.textView.becomeFirstResponder()
-                if selectAllOnFocus {
-                    view.textView.selectAll(nil)
-                    selectAllOnFocus = false
-                }
             } else if !isFocused, view.textView.isFirstResponder {
                 view.textView.resignFirstResponder()
             }
@@ -1441,6 +1459,7 @@ private struct BackgroundToolbarIcon: View {
         final class Coordinator: NSObject, UITextViewDelegate {
             @Binding var text: String
             @Binding var isFocused: Bool
+            var isPlaceholder = false
             var onTextChange: (String) -> Void
             var onSelectionChange: (Int) -> Void
 
@@ -1452,6 +1471,7 @@ private struct BackgroundToolbarIcon: View {
             }
 
             func textViewDidChange(_ textView: UITextView) {
+                isPlaceholder = false
                 text = textView.text
                 onTextChange(textView.text)
             }
@@ -1460,8 +1480,13 @@ private struct BackgroundToolbarIcon: View {
                 onSelectionChange(textView.selectedRange.location)
             }
 
-            func textViewDidBeginEditing(_: UITextView) {
+            func textViewDidBeginEditing(_ textView: UITextView) {
                 isFocused = true
+                // After editing has started: UIKit places the cursor as it starts, which drops a selection made now.
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, isPlaceholder, let textView, textView.isFirstResponder else { return }
+                    textView.selectAll(nil)
+                }
             }
 
             func textViewDidEndEditing(_: UITextView) {
@@ -1513,6 +1538,20 @@ private struct BackgroundToolbarIcon: View {
             isDragging || isResizing
         }
 
+        /// Underlines the mentions as the posted story will show them.
+        func underline(_ ranges: [NSRange]) {
+            // Changing attributes would end an input method's unfinished composition.
+            guard textView.markedTextRange == nil else { return }
+            let storage = textView.textStorage
+            storage.beginEditing()
+            storage.removeAttribute(.underlineStyle, range: NSRange(location: 0, length: storage.length))
+            for range in ranges where NSMaxRange(range) <= storage.length {
+                storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            }
+            storage.endEditing()
+            textView.typingAttributes[.underlineStyle] = nil
+        }
+
         private var dragStartCenter = CGPoint.zero
         private var resizeStartScale: CGFloat = 1
         private var trashIsActive = false
@@ -1557,6 +1596,14 @@ private struct BackgroundToolbarIcon: View {
         @available(*, unavailable)
         required init?(coder _: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            // A new caption is focused before it's on screen, when it can't become first responder yet.
+            if window != nil, isEditingCentered {
+                textView.becomeFirstResponder()
+            }
         }
 
         override func layoutSubviews() {

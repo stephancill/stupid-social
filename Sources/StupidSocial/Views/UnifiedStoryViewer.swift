@@ -2120,8 +2120,8 @@ private func playStoryLikeHaptic() {
     #endif
 }
 
-/// Mentions as links where the story draws them, as Instagram shows them: an underline under the sticker's text
-/// that opens the person's profile, placed in the photo's fitted 9:16 frame and turned with the sticker. In the
+/// Tap areas that open a mentioned person's profile where the story draws their name, placed in the photo's fitted
+/// 9:16 frame and turned with the sticker. They draw nothing: the photo already has the name underlined. In the
 /// viewer's overlay, above the story's tap and swipe gesture, which took the links' touches inside it.
 private struct StoryInlineMentionLinks: View {
     let mentions: [InstagramStoryMention]
@@ -2139,14 +2139,6 @@ private struct StoryInlineMentionLinks: View {
                     } label: {
                         Rectangle()
                             .fill(.clear)
-                            .overlay(alignment: .bottom) {
-                                // The sticker's box runs a little below its text.
-                                Capsule()
-                                    .fill(.white)
-                                    .frame(height: 2)
-                                    .shadow(color: .black.opacity(0.5), radius: 1)
-                                    .padding(.bottom, height * 0.12)
-                            }
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
