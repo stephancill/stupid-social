@@ -62,6 +62,9 @@ public final class InstagramClient {
     var directPageLoads: [String: Task<Void, Error>] = [:]
     /// The newest inbox's `iris_inactive_subscription_uq_seq_id`, where the realtime subscription starts.
     var directIrisSeqId: Int?
+    /// Each thread's mute state from the inbox, mutes sent and pushed changes: the thread query leaves it out, so
+    /// rows built from it would otherwise show muted chats unmuted.
+    var directMutedThreads: [String: Bool] = [:]
     /// Set when Instagram says to slow down; no request goes out for the account until it ends.
     var cooldown = InstagramCooldown()
 

@@ -106,6 +106,11 @@ public final class InstagramLiveFeed: LiveConnecting {
         guard let chatList else { return }
         switch update {
         case let .event(deltas):
+            for delta in deltas where delta.typename == InstagramDirectDelta.changeMuteSettings {
+                if let threadFbid = delta.threadFbid, let isMuted = delta.isMutedNow {
+                    client.directMutedThreads[threadFbid] = isMuted
+                }
+            }
             let threads = Set(deltas.compactMap(\.threadFbid))
             guard !threads.isEmpty else { return }
             pendingRows.formUnion(threads)

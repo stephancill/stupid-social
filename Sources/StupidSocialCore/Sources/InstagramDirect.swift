@@ -56,6 +56,8 @@ struct InstagramDirectThread: Decodable {
     let isGroup: Bool?
     let markedAsUnread: Bool?
     let threadImageUrl: String?
+    /// In the inbox; the thread query leaves it out.
+    var isMuted: Bool? = nil
     let users: [InstagramDirectUser]?
     let viewer: Viewer?
     let slideReadReceipts: [ReadReceipt]?
@@ -139,8 +141,8 @@ struct InstagramDirectMessage: Codable {
     let timestampMs: String?
     /// Such as `TEXT`, `IMAGES`, `MESSAGE_INLINE_SHARE`, `MONTAGE_SHARE_XMA` or `REACTION_LOG_XMAT`.
     let contentType: String?
-    /// The text, or empty for most attachments.
-    let textBody: String?
+    /// The text, or empty for most attachments; an edit's text once edited.
+    var textBody: String?
     /// A one-line description, such as "Dylan sent an attachment." (inbox only).
     let igdSnippet: String?
     let content: InstagramDirectContent?
@@ -149,6 +151,80 @@ struct InstagramDirectMessage: Codable {
     let sender: Sender?
     /// Set on forwards; Instagram doesn't say where from (observed 2026-11-07).
     var igdIsForwarded: Bool? = nil
+    /// One entry per edit; empty when never edited.
+    var slideEditHistory: [Edit]? = nil
+    /// `@` mentions in `text_body`, by UTF-16 position.
+    var mentions: [Mention]? = nil
+    /// The message this one replies to, as Instagram sends it with the reply; `nil` when it was unsent.
+    var repliedToMessage: RepliedMessage? = nil
+
+    /// An entry of `slide_edit_history`; only how many there are matters.
+    struct Edit: Codable {}
+
+    /// `MessagingMentionedUsers`: the mentioned person's messaging id and where the mention is in the text.
+    struct Mention: Codable {
+        let userFbid: String?
+        let offset: Int?
+        let length: Int?
+
+        init(userFbid: String?, offset: Int?, length: Int?) {
+            self.userFbid = userFbid
+            self.offset = offset
+            self.length = length
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            userFbid = try? container.decodeIfPresent(String.self, forKey: .userFbid)
+            offset = try? container.decodeIfPresent(Int.self, forKey: .offset)
+            length = try? container.decodeIfPresent(Int.self, forKey: .length)
+        }
+    }
+
+    /// A quoted message: the replied-to message's fields the reply carries. Decoded field by field, so a shape
+    /// that differs from a thread's messages (its query aliases some fields) never fails the reply itself.
+    struct RepliedMessage: Codable {
+        let messageId: String?
+        let senderFbid: String?
+        let timestampMs: String?
+        let contentType: String?
+        let textBody: String?
+        let content: InstagramDirectContent?
+        let sender: Sender?
+
+        init(messageId: String?, senderFbid: String?, timestampMs: String?, contentType: String?, textBody: String?, content: InstagramDirectContent?, sender: Sender?) {
+            self.messageId = messageId
+            self.senderFbid = senderFbid
+            self.timestampMs = timestampMs
+            self.contentType = contentType
+            self.textBody = textBody
+            self.content = content
+            self.sender = sender
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            messageId = try? container.decodeIfPresent(String.self, forKey: .messageId)
+            senderFbid = try? container.decodeIfPresent(String.self, forKey: .senderFbid)
+            timestampMs = try? container.decodeIfPresent(String.self, forKey: .timestampMs)
+            contentType = try? container.decodeIfPresent(String.self, forKey: .contentType)
+            textBody = try? container.decodeIfPresent(String.self, forKey: .textBody)
+            content = try? container.decodeIfPresent(InstagramDirectContent.self, forKey: .content)
+            sender = try? container.decodeIfPresent(Sender.self, forKey: .sender)
+        }
+
+        /// The quoted message as a message of the thread, for rendering.
+        func message(id: String) -> InstagramDirectMessage {
+            InstagramDirectMessage(
+                id: id, senderFbid: senderFbid, timestampMs: timestampMs, contentType: contentType, textBody: textBody,
+                igdSnippet: nil, content: content, repliedToMessageId: nil, reactions: nil, sender: sender,
+            )
+        }
+    }
+
+    var isEdited: Bool {
+        !(slideEditHistory ?? []).isEmpty
+    }
 
     var sentAt: Date? {
         instagramDirectDate(timestampMs)
@@ -362,6 +438,11 @@ extension InstagramClient {
             threads += page.threadsByFolder.threads
             pageInfo = page.threadsByFolder.pageInfo
         }
+        for thread in threads {
+            if let isMuted = thread.isMuted {
+                directMutedThreads[thread.threadFbid] = isMuted
+            }
+        }
         return threads
     }
 
@@ -374,7 +455,7 @@ extension InstagramClient {
         struct SlideThread: Decodable {
             let asIgDirectThread: InstagramDirectThread?
         }
-        guard let thread = try await directGraphQL(
+        guard var thread = try await directGraphQL(
             SlideThread.self,
             credentials: credentials,
             operation: "IGDThreadDetailQuery",
@@ -384,6 +465,7 @@ extension InstagramClient {
         )?.asIgDirectThread else {
             throw SourceError.serviceError("Instagram Direct thread not found.")
         }
+        thread.isMuted = thread.isMuted ?? directMutedThreads[threadFbid]
         return thread
     }
 
@@ -488,6 +570,140 @@ extension InstagramClient {
         return sent
     }
 
+    /// Changes the text of one of the viewer's text messages, as the web client's edit does (`IGDMAPIEditMessage`,
+    /// probe `direct-edit`). The web client offers it for 15 minutes after sending.
+    func editDirectMessage(threadFbid: String, messageId: String, text: String) async throws {
+        let credentials = try directCredentials()
+        struct Edited: Decodable {
+            let messageId: String?
+        }
+        guard try await directGraphQL(
+            Edited.self,
+            credentials: credentials,
+            operation: "IGDirectEditMessageMutation",
+            pagePath: Self.threadPage(threadFbid),
+            rootField: "direct_edit_message_with_slide_messaging_response",
+            variables: [
+                "body": ["sensitive_string_value": text],
+                "offline_threading_id": Self.offlineThreadingID(),
+                "target_message_id": messageId,
+                "thread_id": threadFbid,
+            ],
+        ) != nil else {
+            throw SourceError.serviceError("Instagram didn't save the edit.")
+        }
+    }
+
+    /// Unsends one of the viewer's messages for everyone (probe `direct-unsend`). The mutation only comes with the
+    /// unsend dialog's module, which the web client bootloads; it takes the thread's legacy id.
+    func unsendDirectMessage(threadFbid _: String, threadId: String, messageId: String) async throws {
+        let credentials = try directCredentials()
+        let operation = "IGDMessageUnsendDialogOffMsysMutation"
+        if docIds[operation] == nil {
+            try await bootloadDocIds(credentials: credentials, modules: ["IGDMessageUnsendDialogOffMsys.react"])
+        }
+        guard let docID = docIds[operation] else {
+            throw SourceError.serviceError("Could not discover Instagram operation \(operation).")
+        }
+        let data = try await graphqlPost(
+            credentials: credentials,
+            docID: docID,
+            variables: ["message_id": messageId, "send_data": ["thread_id": threadId]],
+            friendlyName: operation,
+            rootFieldName: "direct_unsend_message",
+        )
+        let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if let error = (envelope?["errors"] as? [[String: Any]])?.first {
+            throw SourceError.serviceError(error["message"] as? String ?? "Instagram didn't unsend the message.")
+        }
+        guard (envelope?["data"] as? [String: Any])?["direct_unsend_message"] as? Bool == true else {
+            throw SourceError.serviceError("Instagram didn't unsend the message.")
+        }
+    }
+
+    /// Mutes the thread until unmuted, or unmutes it, as the thread details' switch does
+    /// (`IGDInboxInfoMuteToggleOffMsysMutation`, `mute_seconds` -1 or 0, probe `direct-mute`). Returns whether
+    /// Instagram has it muted afterwards.
+    @discardableResult
+    func setDirectThreadMuted(threadFbid: String, muted: Bool) async throws -> Bool {
+        let credentials = try directCredentials()
+        struct Thread: Decodable {
+            let isMuted: Bool?
+        }
+        guard let thread = try await directGraphQL(
+            Thread.self,
+            credentials: credentials,
+            operation: "IGDInboxInfoMuteToggleOffMsysMutation",
+            pagePath: Self.threadPage(threadFbid),
+            rootField: "xig_direct_mute_thread_with_fbid",
+            variables: ["mute_seconds": muted ? -1 : 0, "offline_threading_id": Self.offlineThreadingID(), "thread_fbid": threadFbid],
+        ), let isMuted = thread.isMuted else {
+            throw SourceError.serviceError("Instagram didn't change the chat's notifications.")
+        }
+        directMutedThreads[threadFbid] = isMuted
+        return isMuted
+    }
+
+    /// A photo or video as the web composer sends one (`IGDMAPISendMediaMessage`, probe `direct-send-media`): the
+    /// file POSTed to rupload's `messenger_image` or `messenger_video` with `image_type`/`video_type:
+    /// FILE_ATTACHMENT`, then `IGDirectMediaSendMutation` with the returned `media_id_str`. Each file is its own
+    /// message; Instagram has no captions.
+    func sendDirectMedia(threadFbid: String, data: Data, mimeType: String, isVideo: Bool, viewerFbid: String, replyToMessageId: String?) async throws -> InstagramDirectSentMessage {
+        let credentials = try directCredentials()
+        let (consumer, typeHeader) = isVideo ? ("messenger_video", "video_type") : ("messenger_image", "image_type")
+        let fileExtension = switch mimeType {
+        case "image/png": "png"
+        case "video/quicktime": "mov"
+        case "video/mp4": "mp4"
+        default: "jpg"
+        }
+        let upload = try await webDataRequest(
+            credentials: credentials,
+            method: "POST",
+            url: URL(string: "https://rupload.instagram.com/\(consumer)/\(UUID().uuidString.lowercased())")!,
+            headers: [
+                "X-Entity-Name": "\(isVideo ? "video" : "image")-\(Int64(Date().timeIntervalSince1970 * 1000)).\(fileExtension)",
+                "X-Entity-Type": mimeType,
+                "X-Entity-Length": String(data.count),
+                "Offset": "0",
+                "ig-u-ds-user-id": viewerFbid,
+                typeHeader: "FILE_ATTACHMENT",
+                "Content-Type": mimeType,
+            ],
+            body: data,
+        )
+        let mediaId = try Self.uploadedMediaId(upload)
+        guard let sent = try await directGraphQL(
+            InstagramDirectSentMessage.self,
+            credentials: credentials,
+            operation: "IGDirectMediaSendMutation",
+            pagePath: Self.threadPage(threadFbid),
+            rootField: "xig_direct_media_send_with_slide_messaging_response",
+            variables: [
+                "attachment_fbid": mediaId,
+                "forwarded_from_thread_id": NSNull(),
+                "is_forwarded_from_own_message": NSNull(),
+                "offline_threading_id": Self.offlineThreadingID(),
+                "reply_to_message_id": replyToMessageId ?? NSNull(),
+                "thread_id": threadFbid,
+            ],
+        ) else {
+            throw SourceError.serviceError(isVideo ? "Instagram didn't send the video." : "Instagram didn't send the photo.")
+        }
+        return sent
+    }
+
+    /// rupload's answer: `{media_id, media_id_str}`, sometimes behind `for (;;);`.
+    static func uploadedMediaId(_ data: Data) throws -> String {
+        let text = String(decoding: data, as: UTF8.self)
+        let json = text.hasPrefix("for (;;);") ? String(text.dropFirst(9)) : text
+        let response = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        guard let mediaId = (response?["media_id_str"] as? String) ?? (response?["media_id"]).map({ "\($0)" }) else {
+            throw SourceError.serviceError("Instagram didn't take the file.")
+        }
+        return mediaId
+    }
+
     /// A forward as the web client sends it (`useIGDForwardMessageViaIGDMAPIOffMsys`, probe `direct-forward`,
     /// observed 2026-11-07): text through the text send with `forwarded_from_thread_id` and
     /// `is_forwarded_from_own_message`, one photo, video or voice clip through `IGDMediaForwardPublisherMutation`
@@ -548,12 +764,7 @@ extension InstagramClient {
             ],
             body: data,
         )
-        let text = String(decoding: upload, as: UTF8.self)
-        let json = text.hasPrefix("for (;;);") ? String(text.dropFirst(9)) : text
-        let response = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
-        guard let mediaId = (response?["media_id_str"] as? String) ?? (response?["media_id"]).map({ "\($0)" }) else {
-            throw SourceError.serviceError("Instagram didn't take the voice message.")
-        }
+        let mediaId = try Self.uploadedMediaId(upload)
         guard let sent = try await directGraphQL(
             InstagramDirectSentMessage.self,
             credentials: credentials,
@@ -712,7 +923,7 @@ extension InstagramClient {
 
     /// Doc ids from modules the web client loads on demand. The bootloader answers a POST with the page's ajax
     /// fields with the modules' script URLs (a GET is error 1357004, observed 2026-11-07).
-    private func bootloadDocIds(credentials: InstagramCredentials, modules: [String]) async throws {
+    func bootloadDocIds(credentials: InstagramCredentials, modules: [String]) async throws {
         let state = try await ensureBootstrappedState(credentials: credentials)
         var fields = ["__a": "1", "__user": state.userID ?? "0", "__comet_req": "7", "__req": Self.requestID(count: requestCount), "dpr": "3"]
         let optional: [String: String?] = ["__rev": state.revision, "__spin_r": state.revision, "__hs": state.hasteSession, "__hsi": state.hsi, "lsd": state.lsd, "fb_dtsg": state.fbDtsg]
@@ -808,6 +1019,7 @@ extension InstagramClient: ChatListProvider {
             namesSenderInPreview: isGroup,
             // A group's title may be a custom name or its members' names; the thread doesn't say which.
             titleNamesPeople: true,
+            isMuted: thread.isMuted == true,
             latestMessageId: thread.messages.first?.id,
         )
     }

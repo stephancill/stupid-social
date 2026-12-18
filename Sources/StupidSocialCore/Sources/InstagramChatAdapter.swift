@@ -1,13 +1,15 @@
 import Foundation
 
 /// One Instagram Direct thread: pages its history, follows the account's realtime socket (`InstagramLiveFeed`)
-/// for new messages, sends text and replies, reacts, and moves the read receipt as messages are read. The user's
-/// messages show as seen once someone else's read receipt passes them.
+/// for new, edited and unsent messages, sends text, photos, videos and replies, edits and unsends the user's
+/// messages, reacts, mutes, and moves the read receipt as messages are read. The user's messages show as seen once
+/// someone else's read receipt passes them.
 @MainActor
-public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatReadReceipts, ChatForwarding, ChatVoiceSending, ChatAudioPreviewing, ChatProfileLinking, ChatLiveUpdating {
+public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatReadReceipts, ChatForwarding, ChatVoiceSending, ChatVideoSending, ChatAudioPreviewing, ChatProfileLinking, ChatLiveUpdating, ChatEditing, ChatDeleting, ChatMuting, ChatReferenceResolving {
     public let network = ChatNetwork.instagram
     public let canReply = true
-    public let acceptsAttachments = false
+    /// Photos and videos; the web composer takes nothing else.
+    public let acceptsAttachments = true
     public var onChange: (() -> Void)?
     public var onConnectionLost: ((Error?) -> Void)?
     public var onError: ((Error) -> Void)?
@@ -15,6 +17,10 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
     public let acceptsReactions = true
     public private(set) var info: ChatInfo
     public var history: ChatHistory?
+    /// Quoted messages older than the loaded ones, from the replies that carry them.
+    public private(set) var referencedMessages: [String: ChatMessage] = [:]
+    /// Quoted messages that were unsent: the reply names them but no longer carries them.
+    public private(set) var unavailableReferences: Set<String> = []
 
     private let client: InstagramClient
     private let threadFbid: String
@@ -155,19 +161,38 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
         pendingCatchUp = nil
     }
 
-    /// A new message is written as pushed. Other changes to this thread (reactions, unsends, read receipts) don't
-    /// carry what the chat shows, so the newest page loads, once per burst.
+    /// New messages, edits and unsends are applied as pushed. An edit names no thread, so it applies when the
+    /// message is this chat's. Other changes to this thread (reactions, read receipts) don't carry what the chat
+    /// shows, so the newest page loads, once per burst.
     func handle(_ deltas: [InstagramDirectDelta]) {
         var needsNewest = false
-        for delta in deltas where delta.threadFbid == threadFbid {
-            if delta.typename == "SlideUQPPNewMessage", let message = delta.message {
-                do {
-                    try history?.write([Self.record(message)])
-                } catch {
-                    onError?(error)
+        for delta in deltas {
+            do {
+                switch delta.typename {
+                case InstagramDirectDelta.editMessage:
+                    guard let messageId = delta.messageId, let text = delta.textBody, try history?.record(id: messageId) != nil else { continue }
+                    try applyEdit(text, to: messageId)
+                case InstagramDirectDelta.newMessage where delta.threadFbid == threadFbid:
+                    if let message = delta.message {
+                        try history?.write([Self.record(message)])
+                    } else {
+                        needsNewest = true
+                    }
+                case InstagramDirectDelta.deleteMessage where delta.threadFbid == threadFbid:
+                    if let messageId = delta.messageId {
+                        try history?.delete(ids: [messageId])
+                    } else {
+                        needsNewest = true
+                    }
+                case InstagramDirectDelta.changeMuteSettings:
+                    continue
+                default:
+                    if delta.threadFbid == threadFbid {
+                        needsNewest = true
+                    }
                 }
-            } else {
-                needsNewest = true
+            } catch {
+                onError?(error)
             }
         }
         guard needsNewest, pendingCatchUp == nil else { return }
@@ -179,8 +204,23 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
         }
     }
 
+    /// A photo or video is its own message, as the web composer sends it, and text goes after it as another.
     public func send(_ message: ChatOutgoing) async throws -> String? {
-        let sent = try await client.sendDirectText(threadFbid: threadFbid, text: message.text, replyToMessageId: message.replyToId)
+        var replyToId = message.replyToId
+        var mediaId: String?
+        if let attachment = message.attachment {
+            guard let viewerFbid else { throw SourceError.serviceError("The chat hasn't loaded yet.") }
+            let isVideo = attachment.mimeType.hasPrefix("video/")
+            guard isVideo || ["image/jpeg", "image/png"].contains(attachment.mimeType) else {
+                throw SourceError.serviceError("Instagram only sends photos and videos.")
+            }
+            mediaId = try await client.sendDirectMedia(
+                threadFbid: threadFbid, data: attachment.data, mimeType: attachment.mimeType, isVideo: isVideo, viewerFbid: viewerFbid, replyToMessageId: replyToId,
+            ).id
+            replyToId = nil
+        }
+        guard !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return mediaId }
+        let sent = try await client.sendDirectText(threadFbid: threadFbid, text: message.text, replyToMessageId: replyToId)
         // Added as sent; the next poll replaces it with Instagram's copy, which has the same id.
         let sentMessage = InstagramDirectMessage(
             id: sent.id,
@@ -190,12 +230,65 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
             textBody: message.text,
             igdSnippet: nil,
             content: nil,
-            repliedToMessageId: message.replyToId,
+            repliedToMessageId: replyToId,
             reactions: nil,
             sender: nil,
         )
         try history?.write([Self.record(sentMessage)])
         return sent.id
+    }
+
+    // MARK: Editing, unsending and muting
+
+    /// The text of the user's own text message, for 15 minutes after it was sent, as the web client allows.
+    public func editableText(of message: ChatMessage) -> String? {
+        guard let source = loaded[message.id], isOwn(source), source.contentType == "TEXT",
+              let sent = source.sentAt, Date().timeIntervalSince(sent) < Self.editWindow
+        else { return nil }
+        return source.textBody ?? source.content?.textBody
+    }
+
+    /// The web client's edit window (`getIsMessageTimeBelowEditThresholdOffMsys`, 900 s).
+    static let editWindow: TimeInterval = 900
+
+    public func edit(_ messageId: String, text: String) async throws {
+        try await client.editDirectMessage(threadFbid: threadFbid, messageId: messageId, text: text)
+        try applyEdit(text, to: messageId)
+    }
+
+    private func applyEdit(_ text: String, to messageId: String) throws {
+        try history?.update(id: messageId) { record in
+            var message = try record.decode(InstagramDirectMessage.self)
+            guard message.textBody != text else { return nil }
+            message.textBody = text
+            message.slideEditHistory = (message.slideEditHistory ?? []) + [.init()]
+            return try Self.record(message)
+        }
+    }
+
+    /// Instagram lets the user unsend any of their messages, at any age.
+    public func canDelete(_ message: ChatMessage) -> Bool {
+        guard let source = loaded[message.id] else { return false }
+        return isOwn(source) && source.content?.typename != "SlideMessageAdminText"
+    }
+
+    /// Unsends for everyone; Instagram leaves nothing in its place.
+    public func delete(_ messageId: String) async throws {
+        guard let legacyThreadId else { throw SourceError.serviceError("The chat hasn't loaded yet.") }
+        try await client.unsendDirectMessage(threadFbid: threadFbid, threadId: legacyThreadId, messageId: messageId)
+        try history?.delete(ids: [messageId])
+    }
+
+    /// Mutes until unmuted, as the web client's switch does.
+    public func setMuted(_ muted: Bool) async throws {
+        let isMuted = try await client.setDirectThreadMuted(threadFbid: threadFbid, muted: muted)
+        guard isMuted == muted else {
+            throw SourceError.serviceError("Instagram didn't change the chat's notifications.")
+        }
+    }
+
+    private func isOwn(_ message: InstagramDirectMessage) -> Bool {
+        message.senderFbid != nil && message.senderFbid == viewerFbid
     }
 
     // MARK: Forwarding
@@ -269,7 +362,17 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
         loaded = Dictionary(records.compactMap { try? $0.decode(InstagramDirectMessage.self) }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let sorted = loaded.values.sorted { ($0.sentAt ?? .distantPast, $0.id) < ($1.sentAt ?? .distantPast, $1.id) }
         var totals: [String: [ChatReaction]] = [:]
+        var referenced: [String: ChatMessage] = [:]
+        var unavailable: Set<String> = []
         for message in sorted {
+            // A reply carries the message it quotes, which may be older than what's loaded.
+            if let repliedId = message.repliedToMessageId, loaded[repliedId] == nil {
+                if let replied = message.repliedToMessage {
+                    referenced[repliedId] = chatMessage(replied.message(id: repliedId))
+                } else {
+                    unavailable.insert(repliedId)
+                }
+            }
             guard let reactions = message.reactions, !reactions.isEmpty else { continue }
             // Grouped by `displayEmoji`, so the stored ❤ and a just-sent ❤️ count together.
             totals[message.id] = Dictionary(grouping: reactions, by: { Self.displayEmoji($0.reaction) })
@@ -278,6 +381,8 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
                 }
                 .sorted { ($0.count, $0.emoji) > ($1.count, $1.emoji) }
         }
+        referencedMessages = referenced
+        unavailableReferences = unavailable
         return ChatRendering(messages: sorted.map(chatMessage), reactions: totals)
     }
 
@@ -387,8 +492,22 @@ public final class InstagramChatAdapter: ChatAdapter, ChatReactionSending, ChatR
             embeds: embeds,
             replyToId: message.repliedToMessageId,
             isOwn: isOwn,
+            mentions: text != nil && text == message.textBody ? mentions(in: message) : [],
+            isEdited: message.isEdited,
             forwardedFrom: message.igdIsForwarded == true ? ChatForwardOrigin(name: nil) : nil,
         )
+    }
+
+    /// Mentions by their UTF-16 position in `text_body`, as the person's Instagram user id where the thread names
+    /// them.
+    private func mentions(in message: InstagramDirectMessage) -> [ChatMessageMention] {
+        let length = (message.textBody as NSString?)?.length ?? 0
+        return (message.mentions ?? []).compactMap { mention in
+            guard let fbid = mention.userFbid, let offset = mention.offset, let count = mention.length,
+                  offset >= 0, count > 0, offset + count <= length
+            else { return nil }
+            return ChatMessageMention(range: NSRange(location: offset, length: count), userId: people[fbid]?.id ?? fbid)
+        }
     }
 
     /// A shared post, reel or story as a card that opens it; an expired one as a card with its caption.

@@ -65,16 +65,32 @@ enum InstagramDGW {
 }
 
 /// One change Instagram pushes for Direct: an `IGDSlideDeltaProcessorQuery` result's `slide_delta_processor`
-/// item, such as `SlideUQPPNewMessage` with the new message (shaped like a thread query's message).
+/// item, such as `SlideUQPPNewMessage` with the new message (shaped like a thread query's message). In the
+/// query (observed 2026-12-18): `SlideUQPPDeleteMessage` (an unsend) has `thread_fbid` and `message_id`;
+/// `SlideUQPPEditMessage` has `message_id`, the new `text_body` and `slide_edit_history_entry`, but no thread;
+/// `SlideUQPPChangeMuteSettings` has `thread_fbid` and `is_muted_now`.
 struct InstagramDirectDelta {
+    static let newMessage = "SlideUQPPNewMessage"
+    static let deleteMessage = "SlideUQPPDeleteMessage"
+    static let editMessage = "SlideUQPPEditMessage"
+    static let changeMuteSettings = "SlideUQPPChangeMuteSettings"
+
     let typename: String
     let threadFbid: String?
     let message: InstagramDirectMessage?
+    /// The message an unsend or edit changes.
+    var messageId: String?
+    /// An edit's new text.
+    var textBody: String?
+    var isMutedNow: Bool?
 
-    init(typename: String, threadFbid: String?, message: InstagramDirectMessage?) {
+    init(typename: String, threadFbid: String?, message: InstagramDirectMessage?, messageId: String? = nil, textBody: String? = nil, isMutedNow: Bool? = nil) {
         self.typename = typename
         self.threadFbid = threadFbid
         self.message = message
+        self.messageId = messageId
+        self.textBody = textBody
+        self.isMutedNow = isMutedNow
     }
 
     init?(_ object: [String: Any]) {
@@ -82,6 +98,9 @@ struct InstagramDirectDelta {
         let messageObject = object["message"] as? [String: Any]
         self.typename = typename
         threadFbid = object["thread_fbid"] as? String ?? messageObject?["thread_fbid"] as? String
+        messageId = object["message_id"] as? String
+        textBody = object["text_body"] as? String
+        isMutedNow = object["is_muted_now"] as? Bool
         message = messageObject.flatMap { messageObject in
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
