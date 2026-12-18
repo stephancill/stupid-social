@@ -13,8 +13,12 @@ cookie names `li_at`/`JSESSIONID`), or --simulator (the booted simulator's Linke
 Message text from other people is never printed: messages show sender, time, length, reactions and
 attachment kinds. --show-text prints text only for messages the signed-in user sent.
 
-Mutations (send, react, edit, recall, read, typing) need --expect-name to match a participant's name in
-the conversation, so a typo can't post in the wrong chat.
+Mutations (send, react, edit, recall, read, typing, mute, archive) need --expect-name to match a participant's
+name in the conversation, so a typo can't post in the wrong chat.
+
+The upload, voice, mention, mute, archive and seen-receipt shapes (observed 2026-12-18) were validated with the same
+requests sent from a signed-in www.linkedin.com tab (fetch in the page, the browser's own session), since no
+stored session was valid then; this script sends them the same way.
 
 Examples:
   scripts/linkedin-web-client.py --credentials-file logs/linkedin-cookies.json me
@@ -29,6 +33,13 @@ Examples:
   scripts/linkedin-web-client.py --simulator recall --conversation URN --expect-name Helaine --message URN
   scripts/linkedin-web-client.py --simulator read --conversation URN --expect-name Helaine [--unread]
   scripts/linkedin-web-client.py --simulator typing --conversation URN --expect-name Helaine
+  scripts/linkedin-web-client.py --simulator send --conversation URN --expect-name Helaine --text "" --file photo.png [--kind photo|video|file]
+  scripts/linkedin-web-client.py --simulator send --conversation URN --expect-name Helaine --text "" --voice note.m4a --duration-ms 1200
+  scripts/linkedin-web-client.py --simulator send --conversation URN --expect-name Helaine --text "@Name hi" --mention 0:5:urn:li:fsd_profile:…
+  scripts/linkedin-web-client.py --simulator mute --conversation URN --expect-name Helaine [--off]
+  scripts/linkedin-web-client.py --simulator archive --conversation URN --expect-name Helaine [--off]
+  scripts/linkedin-web-client.py --simulator seen --conversation URN       # seen receipts: who saw up to when
+  scripts/linkedin-web-client.py --simulator conversations --archived
   scripts/linkedin-web-client.py --simulator stream --seconds 60    # realtime events: topic, shape, never others' text
   scripts/linkedin-web-client.py --simulator raw /voyager/api/me
 """
@@ -37,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import sys
 import urllib.error
 import urllib.parse
@@ -64,6 +76,7 @@ Q_CONVERSATION_BY_ID = "messengerConversations.fb3eab135970d880d59c5fad1bc695f9"
 Q_MESSAGES_SYNC = "messengerMessages.5846eeb71c981f11e0134cb6626cc314"  # (conversationUrn) newest
 Q_MESSAGES_BY_TIME = "messengerMessages.d8ea76885a52fd5dc5c317078ab7c977"  # (deliveredAt,conversationUrn,countBefore,countAfter)
 Q_MAILBOX_COUNTS = "messengerMailboxCounts.fc528a5a81a76dff212a4a3d2d48e84b"  # (mailboxUrn)
+Q_SEEN_RECEIPTS = "messengerSeenReceipts.cf8308879a4c9fda117866cac4d163ea"  # (conversationUrn), observed 2026-12-18
 NOTIFICATIONS_DECORATION = "com.linkedin.voyager.dash.deco.identity.notifications.CardsCollectionWithInjectionsNoPills-25"
 
 
@@ -74,7 +87,7 @@ class Client:
         if not self.li_at or not self.jsession:
             raise SystemExit("Credentials need liAt and jsessionId.")
 
-    def request(self, method: str, path: str, accept: str = NORMALIZED, body: Any = None) -> tuple[int, Any]:
+    def request(self, method: str, path: str, accept: str = NORMALIZED, body: Any = None, content_type: str = "text/plain;charset=UTF-8") -> tuple[int, Any]:
         headers = {
             "cookie": f'li_at={self.li_at}; JSESSIONID="{self.jsession}"',
             "csrf-token": self.jsession,
@@ -86,7 +99,7 @@ class Client:
         data = None
         if body is not None:
             data = json.dumps(body).encode()
-            headers["content-type"] = "text/plain;charset=UTF-8"
+            headers["content-type"] = content_type
         request = urllib.request.Request(BASE + path, headers=headers, method=method, data=data)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -113,6 +126,29 @@ class Client:
 
     def post(self, path: str, body: Any) -> tuple[int, Any]:
         return self.request("POST", path, "application/json", body)
+
+    def upload(self, data: bytes, filename: str, mime: str, kind: str) -> str:
+        """Uploads a message's file and returns its asset urn: the upload metadata's single upload URL, then a PUT
+        with its headers (observed 2026-12-18: `SINGLE` for every messaging kind up to the web's 20 MB limit)."""
+        status, meta = self.request(
+            "POST", "/voyager/api/voyagerVideoDashMediaUploadMetadata?action=upload", "application/json",
+            {"mediaUploadType": kind, "fileSize": len(data), "filename": filename}, "application/json; charset=UTF-8",
+        )
+        value = (meta or {}).get("value") or ((meta or {}).get("data") or {}).get("value") if isinstance(meta, dict) else None
+        if status != 200 or not value or value.get("type") != "SINGLE":
+            raise SystemExit(f"upload metadata → {status}: {str(meta)[:300]}")
+        headers = {
+            "cookie": f'li_at={self.li_at}; JSESSIONID="{self.jsession}"',
+            "csrf-token": self.jsession,
+            "user-agent": USER_AGENT,
+            "content-type": mime,
+            **(value.get("singleUploadHeaders") or {}),
+        }
+        request = urllib.request.Request(value["singleUploadUrl"], headers=headers, method="PUT", data=data)
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if response.status not in (200, 201):
+                raise SystemExit(f"upload PUT → {response.status}")
+        return value["urn"]
 
 
 def enc(value: str) -> str:
@@ -256,7 +292,8 @@ def cmd_conversations(client: Client, args: argparse.Namespace) -> Any:
     me_urn = me(client)["profileUrn"]
     # The primary inbox, as the web client's list shows it; the sync query (newest 20 of every category, with
     # a sync token) also returns chats filed elsewhere, such as spam (observed 2026-11-09).
-    query = "(predicateUnions:List((conversationCategoryPredicate:(category:PRIMARY_INBOX))))"
+    category = "ARCHIVE" if args.archived else "PRIMARY_INBOX"
+    query = f"(predicateUnions:List((conversationCategoryPredicate:(category:{category}))))"
     anchor = f",nextCursor:{args.cursor}" if args.cursor else ""
     data = client.graphql(Q_CONVERSATIONS_PAGE, f"(query:{query},count:20,mailboxUrn:{enc(me_urn)}{anchor})")
     coll = data["messengerConversationsByCategoryQuery"]
@@ -319,9 +356,29 @@ def cmd_send(client: Client, args: argparse.Namespace) -> Any:
                 "messageBody": {"text": original["body"]["text"], "attributes": original["body"].get("attributes") or []},
             }
         })
+    if args.file:
+        path = Path(args.file)
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        kind = {"photo": "MESSAGING_PHOTO_ATTACHMENT", "video": "MESSAGING_VIDEO_ATTACHMENT", "file": "MESSAGING_FILE_ATTACHMENT"}[
+            args.kind or ("photo" if mime.startswith("image/") else "video" if mime.startswith("video/") else "file")
+        ]
+        data = path.read_bytes()
+        asset = client.upload(data, path.name, mime, kind)
+        # Photos read back as `vectorImage`, videos as their cover's `vectorImage` (observed 2026-12-18).
+        render.insert(0, {"file": {"assetUrn": asset, "byteSize": len(data), "mediaType": mime, "name": path.name}})
+    if args.voice:
+        path = Path(args.voice)
+        asset = client.upload(path.read_bytes(), path.name, "audio/mp4", "VOICE_MESSAGE")
+        # `audio` needs `assetUrn`; LinkedIn reads the length from the file (observed 2026-12-18).
+        render.insert(0, {"audio": {"assetUrn": asset, "duration": args.duration_ms}})
+    attributes = []
+    for mention in args.mention or []:
+        start, length, urn = mention.split(":", 2)
+        # Sent as `attributeKindUnion`, read back as `attributeKind.entity.urn` (observed 2026-12-18).
+        attributes.append({"start": int(start), "length": int(length), "attributeKindUnion": {"entity": {"urn": urn}}})
     body = {
         "message": {
-            "body": {"attributes": [], "text": args.text},
+            "body": {"attributes": attributes, "text": args.text},
             "renderContentUnions": render,
             "conversationUrn": args.conversation,
             "originToken": str(uuid.uuid4()),
@@ -369,6 +426,34 @@ def cmd_read(client: Client, args: argparse.Namespace) -> Any:
         {"entities": {args.conversation: {"patch": {"$set": {"read": not args.unread}}}}},
     )
     return {"status": status, "response": str(response)[:300] if response else None}
+
+
+def cmd_mute(client: Client, args: argparse.Namespace) -> Any:
+    guard(client, args.conversation, args.expect_name)
+    status, response = client.post(
+        f"/voyager/api/voyagerMessagingDashMessengerConversations/{enc(args.conversation)}",
+        {"patch": {"$set": {"notificationStatus": "ACTIVE" if args.off else "MUTE"}}},
+    )
+    return {"status": status, "response": str(response)[:300] if response else None}
+
+
+def cmd_archive(client: Client, args: argparse.Namespace) -> Any:
+    guard(client, args.conversation, args.expect_name)
+    action = "removeCategory" if args.off else "addCategory"
+    status, response = client.post(
+        f"/voyager/api/voyagerMessagingDashMessengerConversations?action={action}",
+        {"conversationUrns": [args.conversation], "category": "ARCHIVE"},
+    )
+    return {"status": status, "response": str(response)[:300] if response else None}
+
+
+def cmd_seen(client: Client, args: argparse.Namespace) -> Any:
+    me_urn = me(client)["profileUrn"]
+    data = client.graphql(Q_SEEN_RECEIPTS, f"(conversationUrn:{enc(args.conversation)})")
+    return [
+        {"seenAt": r.get("seenAt"), "message": (r.get("message") or {}).get("entityUrn"), "byMe": (r.get("seenByParticipant") or {}).get("hostIdentityUrn") == me_urn}
+        for r in data["messengerSeenReceiptsByConversation"]["elements"]
+    ]
 
 
 def cmd_typing(client: Client, args: argparse.Namespace) -> Any:
@@ -506,13 +591,16 @@ def main() -> None:
     sub.add_parser("badges")
     p = sub.add_parser("conversations")
     p.add_argument("--cursor")
+    p.add_argument("--archived", action="store_true")
+    p = sub.add_parser("seen")
+    p.add_argument("--conversation", required=True)
     p = sub.add_parser("find")
     p.add_argument("--name", required=True)
     p = sub.add_parser("messages")
     p.add_argument("--conversation", required=True)
     p.add_argument("--before", type=int)
     p.add_argument("--show-text", action="store_true")
-    for name in ["send", "react", "edit", "recall", "read", "typing"]:
+    for name in ["send", "react", "edit", "recall", "read", "typing", "mute", "archive"]:
         p = sub.add_parser(name)
         p.add_argument("--conversation", required=True)
         p.add_argument("--expect-name")
@@ -520,6 +608,13 @@ def main() -> None:
             p.add_argument("--text", required=True)
         if name == "send":
             p.add_argument("--reply-to", help="A message urn to reply to.")
+            p.add_argument("--file", help="A photo, video or file to send with the text.")
+            p.add_argument("--kind", choices=["photo", "video", "file"])
+            p.add_argument("--voice", help="An M4A (AAC) recording to send as a voice message.")
+            p.add_argument("--duration-ms", type=int, default=0)
+            p.add_argument("--mention", action="append", help="START:LENGTH:URN, UTF-16 offsets into --text.")
+        if name in ("mute", "archive"):
+            p.add_argument("--off", action="store_true", help="Unmute or unarchive.")
         if name in ("react", "edit", "recall"):
             p.add_argument("--message", required=True)
         if name == "react":

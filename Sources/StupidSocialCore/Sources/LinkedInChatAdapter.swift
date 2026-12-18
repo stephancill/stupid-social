@@ -1,14 +1,16 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// One LinkedIn conversation: pages its history, follows the account's realtime stream (`LinkedInLiveFeed`) for
-/// new and changed messages, reactions, typing and read state, sends text and replies, reacts, edits and unsends
-/// the user's messages, shows typing both ways, and marks the conversation read. LinkedIn keeps read state per
-/// conversation, so it is marked read only once the newest message from someone else has been seen.
+/// new and changed messages, reactions, typing, seen receipts and read state, sends text with mentions, replies,
+/// photos, videos, files and voice messages, reacts, edits and unsends the user's messages, shows typing both ways,
+/// mutes and archives the conversation on LinkedIn, and marks it read. LinkedIn keeps read state per conversation,
+/// so it is marked read only once the newest message from someone else has been seen.
 @MainActor
-public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEditing, ChatDeleting, ChatTyping, ChatReferenceResolving, ChatLiveUpdating {
+public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEditing, ChatDeleting, ChatTyping, ChatReferenceResolving, ChatLiveUpdating, ChatReadReceipts, ChatMentioning, ChatVoiceSending, ChatAudioPreviewing, ChatMuting, ChatArchiving {
     public let network = ChatNetwork.linkedin
     public let canReply = true
-    public let acceptsAttachments = false
+    public let acceptsAttachments = true
     public var onChange: (() -> Void)?
     public var onConnectionLost: ((Error?) -> Void)?
     public var onError: ((Error) -> Void)?
@@ -20,6 +22,8 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
     public let unavailableReferences: Set<String> = []
 
     private let client: LinkedInClient
+    /// Names the account in media URLs (`LinkedInMediaURL`), whose files need its session.
+    private let accountId: String
     private let conversationUrn: String
     /// The messages last rendered: the stretch the chat shows.
     private var loaded: [String: LinkedInMessage] = [:]
@@ -36,9 +40,12 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
     /// Host identity urn → name and when their typing indication ends.
     private var typing: [String: (name: String, until: Date)] = [:]
     private var typingExpiry: Task<Void, Never>?
+    /// Host identity urn → when that participant last saw the conversation, from seen receipts.
+    private var seenAt: [String: Date] = [:]
 
-    public init(client: LinkedInClient, conversationUrn: String, title: String, liveFeed: LinkedInLiveFeed? = nil) {
+    public init(client: LinkedInClient, accountId: String, conversationUrn: String, title: String, liveFeed: LinkedInLiveFeed? = nil) {
         self.client = client
+        self.accountId = accountId
         self.conversationUrn = conversationUrn
         self.liveFeed = liveFeed
         info = ChatInfo(title: title, subtitle: "", showsSenderNames: false, titleIsMemberNames: true)
@@ -65,6 +72,7 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
         let titleIsMemberNames: Bool
         let avatarUserId: String?
         let avatarURL: URL?
+        let seenAt: [String: Date]?
     }
 
     public func restore(state data: Data) {
@@ -75,6 +83,7 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
         info = ChatInfo(title: state.title, subtitle: state.subtitle, showsSenderNames: state.showsSenderNames, titleIsMemberNames: state.titleIsMemberNames)
         info.avatarUserId = state.avatarUserId
         info.avatarURL = state.avatarURL
+        seenAt = state.seenAt ?? [:]
     }
 
     public func state() -> Data? {
@@ -82,6 +91,7 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
             members: members, viewerUrn: viewerUrn, readAt: readAt,
             title: info.title, subtitle: info.subtitle, showsSenderNames: info.showsSenderNames,
             titleIsMemberNames: info.titleIsMemberNames, avatarUserId: info.avatarUserId, avatarURL: info.avatarURL,
+            seenAt: seenAt,
         ))
     }
 
@@ -92,11 +102,13 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
     }
 
     /// The newest page is LinkedIn's sync page, whatever size it picks; earlier ones go back from a delivery time.
-    /// The first newest page of a visit also reads the conversation, for its members and read position.
+    /// The first newest page of a visit also reads the conversation, for its members and read position. Every newest
+    /// page reads the seen receipts too, which don't fail the page.
     public func fetch(_ request: ChatPageRequest) async throws -> ChatPage {
         switch request {
         case .newest:
             let page: [LinkedInMessage]
+            async let loadingReceipts = try? client.seenReceipts(conversationUrn: conversationUrn)
             if !hasLoadedConversation {
                 let viewerUrn = try await client.me().profileUrn
                 async let loadingConversation = client.conversation(urn: conversationUrn)
@@ -105,6 +117,9 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
                 hasLoadedConversation = true
             } else {
                 page = try await client.messages(conversationUrn: conversationUrn)
+            }
+            for receipt in await loadingReceipts ?? [] {
+                applySeen(receipt)
             }
             rememberActors(page)
             return try ChatPage(records: page.map(Self.record), earlier: page.map(\.deliveredAtMs).min().map { ChatCursor(String($0)) })
@@ -159,11 +174,132 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
         }
     }
 
+    /// One file per message, as the web composer sends them: photos, videos and other files are uploaded first.
     public func send(_ message: ChatOutgoing) async throws -> String? {
         let replyTo = message.replyToId.flatMap(stored)
-        let sent = try await client.send(conversationUrn: conversationUrn, text: message.text, replyTo: replyTo)
+        let (text, mentions) = Self.resolvingMentions(in: message.text, names: mentionNames)
+        var media: LinkedInOutgoingMedia?
+        if let attachment = message.attachment {
+            let type = UTType(mimeType: attachment.mimeType)
+            let kind: LinkedInClient.UploadKind = if attachment.isImage || type?.conforms(to: .image) == true {
+                .photo
+            } else if type?.conforms(to: .movie) == true {
+                .video
+            } else {
+                .file
+            }
+            let assetUrn = try await client.upload(attachment.data, filename: attachment.filename, mimeType: attachment.mimeType, kind: kind)
+            media = .file(assetUrn: assetUrn, byteSize: attachment.data.count, mediaType: attachment.mimeType, name: attachment.filename)
+        }
+        let sent = try await client.send(conversationUrn: conversationUrn, text: text, mentions: mentions, attachment: media, replyTo: replyTo)
         try await refreshNewest()
         return sent.entityUrn
+    }
+
+    // MARK: Voice messages
+
+    /// AAC in an M4A file, uploaded as a voice message (`VOICE_MESSAGE`) and sent as `audio`, as LinkedIn's apps
+    /// send them; the web client plays them but can't record one. LinkedIn works out the length from the file.
+    public func send(voice: ChatVoiceNote, replyToId: String?) async throws -> String? {
+        let file = try await ChatVoiceFile.attachment(for: voice)
+        let assetUrn = try await client.upload(file.data, filename: file.filename, mimeType: file.mimeType, kind: .voice)
+        let replyTo = replyToId.flatMap(stored)
+        let sent = try await client.send(
+            conversationUrn: conversationUrn, text: "",
+            attachment: .voice(assetUrn: assetUrn, durationMs: Int64((voice.duration * 1000).rounded())), replyTo: replyTo,
+        )
+        try await refreshNewest()
+        return sent.entityUrn
+    }
+
+    /// `previewId` is the voice message's media URL (`LinkedInMediaURL`); LinkedIn serves it as MPEG-4 audio.
+    public func audioPreviewURL(for previewId: String) async -> URL? {
+        guard let url = URL(string: previewId) else { return nil }
+        return try? await ChatMediaFiles.shared.file(for: url, filename: "voice.m4a")
+    }
+
+    // MARK: Seen receipts
+
+    private func applySeen(_ receipt: LinkedInSeenReceipt) {
+        let participant = receipt.seenByParticipant.hostIdentityUrn
+        guard participant != viewerUrn, receipt.seenDate > (seenAt[participant] ?? .distantPast) else { return }
+        seenAt[participant] = receipt.seenDate
+    }
+
+    /// Seen once anyone else has seen the conversation since the message was sent. LinkedIn sends no receipts while
+    /// the user has them turned off, so messages then stay sent.
+    public func receipt(for message: ChatMessage) -> ChatReceipt? {
+        guard message.isOwn, let sent = message.timestamp else { return nil }
+        return seenAt.values.contains { $0 >= sent } ? .seen : .sent
+    }
+
+    // MARK: Muting and archiving
+
+    public func setMuted(_ muted: Bool) async throws {
+        try await client.setMuted(conversationUrn: conversationUrn, muted: muted)
+    }
+
+    public func setArchived(_ archived: Bool) async throws {
+        try await client.setArchived(conversationUrn: conversationUrn, archived: archived)
+    }
+
+    // MARK: Mentions
+
+    /// Mentions are marked by position (`ChatMessage.mentions`), not written as `@user_id`.
+    public var mentionPattern: NSRegularExpression? {
+        nil
+    }
+
+    /// Everyone else in the conversation, by host identity urn.
+    public var mentionNames: [String: String] {
+        members.filter { $0.key != viewerUrn }.mapValues(\.name)
+    }
+
+    /// In group chats, the other members whose name, or a word of it, starts with the query. Each is inserted as
+    /// `@<host identity urn>`, which sending turns into their name and a mention.
+    public func mentionSuggestions(for query: String) -> [ChatUser] {
+        guard info.showsSenderNames else { return [] }
+        let query = query.lowercased()
+        return members.values
+            .filter { $0.id != viewerUrn }
+            .filter { member in
+                let name = member.name.lowercased()
+                return query.isEmpty || name.hasPrefix(query) || name.split(separator: " ").contains { $0.hasPrefix(query) }
+            }
+            .sorted { $0.name < $1.name }
+            .prefix(5)
+            .map(\.self)
+    }
+
+    /// The text with each `@<host identity urn>` the composer put in replaced by the person's name, and the mentions
+    /// that go with it. Urns of people not in `names` stay as typed.
+    nonisolated static func resolvingMentions(in text: String, names: [String: String]) -> (text: String, mentions: [LinkedInMention]) {
+        let source = text as NSString
+        let output = NSMutableString()
+        var mentions: [LinkedInMention] = []
+        var cursor = 0
+        for match in urnMentionPattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let urn = source.substring(with: match.range(at: 1))
+            guard let name = names[urn] else { continue }
+            output.append(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            mentions.append(LinkedInMention(start: output.length, length: (name as NSString).length, urn: urn))
+            output.append(name)
+            cursor = NSMaxRange(match.range)
+        }
+        output.append(source.substring(from: cursor))
+        return (output as String, mentions)
+    }
+
+    private nonisolated static let urnMentionPattern = try! NSRegularExpression(pattern: #"(?<![\w@])@(urn:li:fsd_profile:[A-Za-z0-9_-]+)"#)
+
+    /// The text with each mention written back as `@<host identity urn>`, as the composer writes one, so an edit keeps
+    /// them.
+    nonisolated static func writingMentions(of body: LinkedInText) -> String {
+        let text = NSMutableString(string: body.text)
+        for mention in (body.mentions ?? []).sorted(by: { $0.start > $1.start }) where NSMaxRange(mention.range) <= text.length {
+            text.replaceCharacters(in: mention.range, with: "@\(mention.urn)")
+        }
+        return text as String
     }
 
     // MARK: Read position
@@ -189,11 +325,20 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
 
     public func editableText(of message: ChatMessage) -> String? {
         guard let original = loaded[message.id], original.sender.hostIdentityUrn == viewerUrn, !original.isRecalled else { return nil }
-        return original.body?.text
+        return original.body.map(Self.writingMentions(of:))
     }
 
     public func edit(_ messageId: String, text: String) async throws {
-        try await client.edit(messageUrn: messageId, text: text)
+        var names = mentionNames
+        // People the message mentions keep the names it showed, even if they've left.
+        if let body = loaded[messageId]?.body {
+            let original = body.text as NSString
+            for mention in body.mentions ?? [] where NSMaxRange(mention.range) <= original.length {
+                names[mention.urn] = names[mention.urn] ?? original.substring(with: mention.range)
+            }
+        }
+        let (resolved, mentions) = Self.resolvingMentions(in: text, names: names)
+        try await client.edit(messageUrn: messageId, text: resolved, mentions: mentions)
         try await refreshNewest()
     }
 
@@ -254,6 +399,9 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
         case let .typing(conversation, participant) where conversation == conversationUrn && participant.hostIdentityUrn != viewerUrn:
             typing[participant.hostIdentityUrn] = (participant.name, Date().addingTimeInterval(5))
             scheduleTypingExpiry()
+            onChange?()
+        case let .seen(receipt) where stored(receipt.message.entityUrn) != nil:
+            applySeen(receipt)
             onChange?()
         default:
             break
@@ -387,7 +535,7 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
         for content in message.renderContent {
             if let replied = content.repliedMessageContent {
                 replyToId = replied.originalMessage?.entityUrn
-            } else if let embed = Self.embed(content) {
+            } else if let embed = Self.embed(content, accountId: accountId) {
                 embeds.append(embed)
             }
             if let forwarded = content.forwardedMessageContent {
@@ -396,8 +544,11 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
             }
         }
         var text = message.text ?? forwardedText
+        var mentions = message.text == nil ? [] : (message.body?.mentions ?? []).map { ChatMessageMention(range: $0.range, userId: $0.urn) }
         if let subject = message.subject, !subject.isEmpty {
             text = [subject, text].compactMap(\.self).joined(separator: "\n\n")
+            let shift = (subject as NSString).length + 2
+            mentions = mentions.map { ChatMessageMention(range: NSRange(location: $0.range.location + shift, length: $0.range.length), userId: $0.userId) }
         }
         if text == nil, embeds.isEmpty {
             text = message.renderContentFallbackText
@@ -410,14 +561,17 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
             embeds: embeds,
             replyToId: replyToId,
             isOwn: isOwn,
+            mentions: mentions,
             isEdited: message.isEdited,
             forwardedFrom: forwardedFrom,
         )
     }
 
-    static func embed(_ content: LinkedInRenderContent) -> ChatEmbed? {
+    /// Media on `www.linkedin.com/dms/…` loads through `LinkedInMediaURL`, with the account's session.
+    static func embed(_ content: LinkedInRenderContent, accountId: String) -> ChatEmbed? {
+        let media = { (url: URL) in LinkedInMediaURL.make(url, accountId: accountId) }
         if let image = content.vectorImage, let url = image.url(width: 1280) {
-            return .image(url: url, aspectRatio: image.aspectRatio, alt: nil, link: nil, opensViewer: true)
+            return .image(url: media(url), aspectRatio: image.aspectRatio, alt: nil, link: nil, opensViewer: true)
         }
         if let gif = content.externalMedia, let url = gif.media?.url {
             let size = aspectRatio(width: gif.media?.originalWidth, height: gif.media?.originalHeight)
@@ -430,14 +584,14 @@ public final class LinkedInChatAdapter: ChatAdapter, ChatReactionSending, ChatEd
             let stream = video.progressiveStreams?.max { ($0.width ?? 0) < ($1.width ?? 0) }
             guard let url = stream?.streamingLocations?.first?.url else { return nil }
             let ratio = aspectRatio(width: stream?.width, height: stream?.height)
-            return .video(url: url, posterURL: video.thumbnail?.url(width: 640), aspectRatio: ratio, duration: video.duration.map { duration(milliseconds: $0) }, isGIF: false)
+            return .video(url: media(url), posterURL: video.thumbnail?.url(width: 640).map(media), aspectRatio: ratio, duration: video.duration.map { duration(milliseconds: $0) }, isGIF: false)
         }
         if let file = content.file, let url = file.url {
             let size = file.byteSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
-            return .file(url: url, filename: file.name ?? "File", subtitle: size, thumbnailURL: nil)
+            return .file(url: media(url), filename: file.name ?? "File", subtitle: size, thumbnailURL: nil)
         }
-        if let audio = content.audio {
-            return .card(title: "Voice message", subtitle: audio.duration.map { duration(milliseconds: $0) }, systemImage: "waveform", imageURL: nil, link: nil)
+        if let audio = content.audio, let url = audio.url {
+            return .voice(previewId: media(url).absoluteString, duration: audio.duration.map { Double($0) / 1000 }, waveform: [])
         }
         if let host = content.hostUrnData, let urn = host.hostUrn {
             return .card(title: "Shared a post", subtitle: "LinkedIn", systemImage: "text.bubble", imageURL: nil, link: postURL(urn: urn))

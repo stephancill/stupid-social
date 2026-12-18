@@ -4,9 +4,89 @@ import Foundation
 // as `scripts/linkedin-web-client.py` records them (observed 2026-11-09). Unions and fields the app doesn't show are
 // left out, and members that don't decode are skipped rather than failing the page.
 
-/// `{text, attributes}`; the attributes (bold, links) aren't shown.
+/// `{text, attributes}`. Of the attributes only mentions are kept (`attributeKind.entity`); bold, links and the
+/// rest aren't shown.
 struct LinkedInText: Codable, Hashable {
     let text: String
+    /// Mentions, by UTF-16 offset and length into `text`.
+    var mentions: [LinkedInMention]?
+
+    init(text: String, mentions: [LinkedInMention]? = nil) {
+        self.text = text
+        self.mentions = mentions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case text, attributes, mentions
+    }
+
+    private struct Attribute: Decodable {
+        struct Kind: Decodable {
+            struct Entity: Decodable {
+                let urn: String
+            }
+
+            let entity: Entity?
+        }
+
+        let start: Int
+        let length: Int
+        let attributeKind: Kind?
+    }
+
+    /// LinkedIn's `attributes`, or the `mentions` a stored record was written with.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        text = try container.decode(String.self, forKey: .text)
+        if let stored = try? container.decodeIfPresent([LinkedInMention].self, forKey: .mentions) {
+            mentions = stored
+        } else {
+            let attributes = (try? container.decodeIfPresent(LinkedInLossyList<Attribute>.self, forKey: .attributes))?.elements ?? []
+            let found = attributes.compactMap { attribute in
+                attribute.attributeKind?.entity.map { LinkedInMention(start: attribute.start, length: attribute.length, urn: $0.urn) }
+            }
+            mentions = found.isEmpty ? nil : found
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(text, forKey: .text)
+        try container.encodeIfPresent(mentions, forKey: .mentions)
+    }
+}
+
+/// A mention in a message's text: a member's profile (`urn:li:fsd_profile:…`) over a UTF-16 range.
+struct LinkedInMention: Codable, Hashable {
+    let start: Int
+    let length: Int
+    let urn: String
+
+    var range: NSRange {
+        NSRange(location: start, length: length)
+    }
+
+    /// As `createMessage` takes it: `attributeKindUnion`, which messages read back as `attributeKind` (observed
+    /// 2026-12-18).
+    var attribute: [String: Any] {
+        ["start": start, "length": length, "attributeKindUnion": ["entity": ["urn": urn]]]
+    }
+}
+
+/// An uploaded file as a message sends it: photos, videos and files as `file` (LinkedIn turns photos into
+/// `vectorImage`, and videos read back as their cover), voice messages as `audio` (observed 2026-12-18).
+enum LinkedInOutgoingMedia {
+    case file(assetUrn: String, byteSize: Int, mediaType: String, name: String)
+    case voice(assetUrn: String, durationMs: Int64)
+
+    var renderContent: [String: Any] {
+        switch self {
+        case let .file(assetUrn, byteSize, mediaType, name):
+            ["file": ["assetUrn": assetUrn, "byteSize": byteSize, "mediaType": mediaType, "name": name]]
+        case let .voice(assetUrn, durationMs):
+            ["audio": ["assetUrn": assetUrn, "duration": durationMs]]
+        }
+    }
 }
 
 /// `com.linkedin.common.VectorImage`: a root URL and sized variants whose path segments complete it.
@@ -283,12 +363,14 @@ struct LinkedInConversation: Decodable {
     let title: String?
     /// `ACTIVE`, or `MUTE` for a muted chat.
     let notificationStatus: String?
+    /// Such as `INBOX`, `PRIMARY_INBOX`, `ARCHIVE` or `INMAIL`. An archived chat can keep `PRIMARY_INBOX`.
+    let categories: [String]
     let conversationUrl: URL?
     /// The newest message, for the Chats list.
     let messages: Messages?
 
     enum CodingKeys: String, CodingKey {
-        case entityUrn, conversationParticipants, unreadCount, lastActivityAt, lastReadAt, read, groupChat, title, notificationStatus, conversationUrl, messages
+        case entityUrn, conversationParticipants, unreadCount, lastActivityAt, lastReadAt, read, groupChat, title, notificationStatus, categories, conversationUrl, messages
     }
 
     init(from decoder: Decoder) throws {
@@ -302,6 +384,7 @@ struct LinkedInConversation: Decodable {
         groupChat = try? container.decodeIfPresent(Bool.self, forKey: .groupChat)
         title = try? container.decodeIfPresent(String.self, forKey: .title)
         notificationStatus = try? container.decodeIfPresent(String.self, forKey: .notificationStatus)
+        categories = (try? container.decodeIfPresent([String].self, forKey: .categories)) ?? []
         conversationUrl = try? container.decodeIfPresent(URL.self, forKey: .conversationUrl)
         messages = try? container.decodeIfPresent(Messages.self, forKey: .messages)
     }
@@ -318,6 +401,10 @@ struct LinkedInConversation: Decodable {
         if let title, !title.isEmpty { return title }
         let names = others(viewerUrn: viewerUrn).map(\.name)
         return names.isEmpty ? "LinkedIn Chat" : names.joined(separator: ", ")
+    }
+
+    var isArchived: Bool {
+        categories.contains("ARCHIVE")
     }
 
     var lastReadDate: Date? {
@@ -338,6 +425,59 @@ struct LinkedInSentMessage: Decodable {
 
 struct LinkedInSentResponse: Decodable {
     let value: LinkedInSentMessage
+}
+
+/// What `voyagerVideoDashMediaUploadMetadata?action=upload` answers (observed 2026-12-18).
+struct LinkedInUploadMetadata: Decodable {
+    /// `urn:li:digitalmediaAsset:…`, which the message names.
+    let urn: String
+    /// `SINGLE` for every messaging upload up to the 20 MB limit.
+    let type: String
+    let singleUploadUrl: URL?
+    /// Such as `media-type-family: STILLIMAGE`, sent with the upload.
+    let singleUploadHeaders: [String: String]?
+}
+
+struct LinkedInUploadMetadataResponse: Decodable {
+    let value: LinkedInUploadMetadata
+}
+
+/// The latest message one participant has seen (`get-seen-receipts-by-conversation` and the
+/// `messageSeenReceiptsTopic` stream, observed 2026-12-18): one per other participant.
+struct LinkedInSeenReceipt: Decodable, Hashable {
+    struct Ref: Decodable, Hashable {
+        let entityUrn: String
+    }
+
+    struct Participant: Decodable, Hashable {
+        let hostIdentityUrn: String
+    }
+
+    /// Milliseconds.
+    let seenAt: Int64
+    let message: Ref
+    let seenByParticipant: Participant
+
+    var seenDate: Date {
+        Date(timeIntervalSince1970: Double(seenAt) / 1000)
+    }
+}
+
+struct LinkedInSeenReceiptsData: Decodable {
+    struct Page: Decodable {
+        let elements: [LinkedInSeenReceipt]
+
+        enum CodingKeys: String, CodingKey {
+            case elements
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            elements = try container.decode(LinkedInLossyList<LinkedInSeenReceipt>.self, forKey: .elements).elements
+        }
+    }
+
+    let messengerSeenReceiptsByConversation: Page
 }
 
 // MARK: GraphQL envelopes

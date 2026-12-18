@@ -131,7 +131,8 @@ Sources/
       LinkedInModels.swift          # LinkedIn messenger models, notification cards and the normalized-JSON parser
       LinkedInNotificationSource.swift # LinkedIn Notifications tab cards as feed items
       LinkedInChat.swift            # LinkedIn Chats list rows (primary inbox)
-      LinkedInChatAdapter.swift     # LinkedIn chat adapter: history, polling, send, replies, reactions, edit, unsend, typing, read state
+      LinkedInChatAdapter.swift     # LinkedIn chat adapter: history, polling, send (files, voice, mentions), replies, reactions, edit, unsend, typing, seen receipts, mute, archive, read state
+      LinkedInMedia.swift           # limedia: URLs and their URLProtocol: message media downloaded with the account's session
       DebugNotificationsClient.swift / DebugNotificationSource.swift
       DemoData.swift / DemoChats.swift  # Demo mode feed, story bar and chats (fake data, no credentials)
       ApronModels.swift / ApronClient.swift / ApronNotificationSource.swift  # Apron Chat Protocol WebSocket client
