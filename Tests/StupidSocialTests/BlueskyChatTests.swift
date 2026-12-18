@@ -144,4 +144,150 @@ final class BlueskyChatTests: XCTestCase {
         try reopened.restore(state: XCTUnwrap(adapter.state()))
         XCTAssertEqual(try reopened.render(chat.store.window(chatKey: chat.chatKey, at: .newest(count: 10)).records).messages, messages)
     }
+
+    private func adapter(group: Bool = false) throws -> (BlueskyChatAdapter, StoredChat<BlueskyChatAdapter>) {
+        let state: [String: Any] = [
+            "members": [
+                viewer: ["id": viewer, "name": "You", "isSystem": false],
+                friend: ["id": friend, "name": "Friend", "isSystem": false],
+            ],
+            "viewerDid": viewer,
+            "title": group ? "Group" : "Friend",
+            "subtitle": "",
+            "showsSenderNames": group,
+        ]
+        let adapter = BlueskyChatAdapter(client: client, convoId: "c1", title: "Friend")
+        try adapter.restore(state: JSONSerialization.data(withJSONObject: state))
+        return try (adapter, StoredChat(adapter))
+    }
+
+    func testRepliesQuoteLoadedOlderAndUnavailableMessages() throws {
+        let olderParent = """
+        {"$type": "chat.bsky.convo.defs#messageView", "id": "m0", "rev": "r0", "text": "Earlier",
+         "sender": {"did": "\(friend)"}, "sentAt": "2026-10-29T09:00:00.000Z"}
+        """
+        let loadedParent = """
+        {"$type": "chat.bsky.convo.defs#messageView", "id": "m1", "rev": "r1", "text": "Hi",
+         "sender": {"did": "\(friend)"}, "sentAt": "2026-10-29T10:00:01.000Z"}
+        """
+        let beforeJoining = #"{"$type": "chat.bsky.convo.defs#messageBeforeUserJoinedGroupView"}"#
+        let page = try decode(BlueskyMessagesPage.self, """
+        {"messages": [
+          {"$type": "chat.bsky.convo.defs#messageView", "id": "m4", "rev": "r4", "text": "Before",
+           "sender": {"did": "\(viewer)"}, "sentAt": "2026-10-29T10:00:04.000Z", "replyTo": \(beforeJoining)},
+          {"$type": "chat.bsky.convo.defs#messageView", "id": "m3", "rev": "r3", "text": "Older",
+           "sender": {"did": "\(viewer)"}, "sentAt": "2026-10-29T10:00:03.000Z", "replyTo": \(olderParent)},
+          {"$type": "chat.bsky.convo.defs#messageView", "id": "m2", "rev": "r2", "text": "Yes",
+           "sender": {"did": "\(viewer)"}, "sentAt": "2026-10-29T10:00:02.000Z", "replyTo": \(loadedParent)},
+          \(message(id: "m1", sender: friend, at: 1))
+        ]}
+        """)
+        let (adapter, chat) = try adapter()
+        try chat.apply(ChatPage(records: page.messages.elements.map(BlueskyChatAdapter.record), earlier: nil))
+
+        let messages = chat.messages
+        XCTAssertTrue(adapter.canReply)
+        XCTAssertEqual(messages.map(\.replyToId), [nil, "m1", "m0", "before-joining:m4"])
+        XCTAssertEqual(adapter.referencedMessages.keys.sorted(), ["m0"], "only quoted messages that aren't loaded")
+        XCTAssertEqual(adapter.referencedMessages["m0"]?.text, "Earlier")
+        XCTAssertEqual(adapter.referencedMessages["m0"]?.sender.name, "Friend")
+        XCTAssertEqual(adapter.unavailableReferences, ["before-joining:m4"])
+    }
+
+    func testGroupSystemMessagesMembersAndLock() throws {
+        let stranger = "did:plc:stranger"
+        let page = try decode(BlueskyMessagesPage.self, """
+        {"messages": [
+          {"$type": "chat.bsky.convo.defs#messageView", "id": "m3", "rev": "r3", "text": "hey",
+           "sender": {"did": "\(stranger)"}, "sentAt": "2026-10-29T10:00:03.000Z"},
+          {"$type": "chat.bsky.convo.defs#systemMessageView", "id": "m2", "rev": "r2", "sentAt": "2026-10-29T10:00:02.000Z",
+           "data": {"$type": "chat.bsky.convo.defs#systemMessageDataAddMember", "member": {"did": "\(stranger)"},
+                    "role": "standard", "addedBy": {"did": "\(viewer)"}}},
+          {"$type": "chat.bsky.convo.defs#systemMessageView", "id": "m1", "rev": "r1", "sentAt": "2026-10-29T10:00:01.000Z",
+           "data": {"$type": "chat.bsky.convo.defs#systemMessageDataEditGroup", "oldName": "Old", "newName": "New"}}
+        ],
+        "relatedProfiles": [{"did": "\(stranger)", "handle": "stranger.bsky.social", "displayName": "Stranger"}]}
+        """)
+        XCTAssertEqual(page.messages.elements.count, 3, "system messages decode without a sender")
+        XCTAssertNil(page.messages.elements[1].sender)
+        XCTAssertFalse(page.messages.elements[1].isFromOthers(viewerDid: viewer))
+
+        let (adapter, chat) = try adapter(group: true)
+        // The page's related profiles name senders beyond the chat's few members, as a fetch applies them.
+        let state: [String: Any] = [
+            "members": [
+                viewer: ["id": viewer, "name": "You", "isSystem": false],
+                stranger: ["id": stranger, "name": "Stranger", "isSystem": false],
+            ],
+            "viewerDid": viewer, "title": "New", "subtitle": "3 members", "showsSenderNames": true, "isReadOnly": true,
+        ]
+        try adapter.restore(state: JSONSerialization.data(withJSONObject: state))
+        try chat.apply(ChatPage(records: page.messages.elements.map(BlueskyChatAdapter.record), earlier: nil))
+
+        let messages = chat.messages
+        XCTAssertEqual(messages.map(\.text), ["The group was renamed \"New\"", "You added Stranger", "hey"])
+        XCTAssertTrue(messages[0].sender.isSystem)
+        XCTAssertEqual(messages[2].sender.name, "Stranger")
+        XCTAssertTrue(adapter.isReadOnly)
+    }
+
+    func testGroupConvoSummary() throws {
+        let convo = try decode(BlueskyConvo.self, """
+        {"id": "g1", "rev": "r", "status": "accepted", "unreadCount": 0,
+         "kind": {"$type": "chat.bsky.convo.defs#groupConvo", "name": "Weekend", "memberCount": 5, "lockStatus": "unlocked"},
+         "members": [{"did": "\(viewer)", "handle": "me.bsky.social"}, {"did": "\(friend)", "handle": "friend.bsky.social", "displayName": "Friend"}],
+         "lastMessage": {"$type": "chat.bsky.convo.defs#systemMessageView", "id": "s1", "rev": "r1", "sentAt": "2026-10-29T10:00:01.000Z",
+           "data": {"$type": "chat.bsky.convo.defs#systemMessageDataMemberLeave", "member": {"did": "\(friend)"}}}}
+        """)
+        XCTAssertTrue(convo.isGroup(viewerDid: viewer), "a group of two is still a group")
+        XCTAssertFalse(convo.isLocked)
+        let summary = BlueskyClient.chatSummary(convo, viewerDid: viewer)
+        XCTAssertEqual(summary.title, "Weekend")
+        XCTAssertNil(summary.avatarURL)
+        XCTAssertEqual(summary.preview, "Friend left")
+    }
+
+    func testMentionFacetsAsUTF16Ranges() throws {
+        // "👋 @friend.bsky.social hi": the emoji is 4 UTF-8 bytes but 2 UTF-16 units.
+        let page = try decode(BlueskyMessagesPage.self, """
+        {"messages": [{"$type": "chat.bsky.convo.defs#messageView", "id": "m1", "rev": "r1",
+          "text": "👋 @friend.bsky.social hi", "sender": {"did": "\(friend)"}, "sentAt": "2026-10-29T10:00:01.000Z",
+          "facets": [{"index": {"byteStart": 5, "byteEnd": 24}, "features": [{"$type": "app.bsky.richtext.facet#mention", "did": "\(viewer)"}]},
+                     {"index": {"byteStart": 25, "byteEnd": 99}, "features": [{"$type": "app.bsky.richtext.facet#mention", "did": "\(viewer)"}]}]}]}
+        """)
+        let (_, chat) = try adapter()
+        try chat.apply(ChatPage(records: page.messages.elements.map(BlueskyChatAdapter.record), earlier: nil))
+        let message = try XCTUnwrap(chat.messages.first)
+        XCTAssertEqual(message.mentions, [ChatMessageMention(range: NSRange(location: 3, length: 19), userId: viewer)], "a facet past the text is dropped")
+        XCTAssertEqual(try (XCTUnwrap(message.text) as NSString).substring(with: message.mentions[0].range), "@friend.bsky.social")
+    }
+
+    func testRichTextFindsLinksAndMentionsByBytes() {
+        let text = "é see https://bsky.app/profile/a.b and (@alice.bsky.social) not me@mail.com or @nodot"
+        let links = BlueskyRichText.links(in: text)
+        XCTAssertEqual(links.map(\.url), ["https://bsky.app/profile/a.b"])
+        XCTAssertEqual(links.first?.bytes, 7 ..< 35, "é takes two bytes")
+        let mentions = BlueskyRichText.mentions(in: text)
+        XCTAssertEqual(mentions.map(\.handle), ["alice.bsky.social"])
+        let bytes = Array(text.utf8)
+        XCTAssertEqual(mentions.first.map { String(decoding: bytes[$0.bytes], as: UTF8.self) }, "@alice.bsky.social")
+    }
+
+    func testOnlySharedPostsForwardNatively() throws {
+        let post = """
+        {"$type": "app.bsky.embed.record#view", "record": {"$type": "app.bsky.embed.record#viewRecord",
+          "uri": "at://did:plc:author/app.bsky.feed.post/3abc", "cid": "bafycid",
+          "author": {"did": "did:plc:author", "handle": "author.bsky.social"}, "value": {"text": "A post"}}}
+        """
+        let page = try decode(BlueskyMessagesPage.self, """
+        {"messages": [\(message(id: "m2", sender: friend, at: 2, text: "look", embed: post)), \(message(id: "m1", sender: friend, at: 1))]}
+        """)
+        let (adapter, chat) = try adapter()
+        try chat.apply(ChatPage(records: page.messages.elements.map(BlueskyChatAdapter.record), earlier: nil))
+        let messages = chat.messages
+        XCTAssertNil(adapter.forwardReference(for: messages[0]), "text goes as a copy")
+        let reference = try XCTUnwrap(adapter.forwardReference(for: messages[1]))
+        let decoded = try JSONSerialization.jsonObject(with: Data(reference.utf8)) as? [String: String]
+        XCTAssertEqual(decoded, ["text": "look", "uri": "at://did:plc:author/app.bsky.feed.post/3abc", "cid": "bafycid"])
+    }
 }

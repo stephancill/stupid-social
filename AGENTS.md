@@ -121,8 +121,8 @@ Sources/
       XClient.swift / XNotificationSource.swift
       FarcasterClient.swift / FarcasterNotificationSource.swift
       BlueskyClient.swift / BlueskyNotificationSource.swift
-      BlueskyChat.swift             # Bluesky chat.bsky.convo models and calls (proxied through the PDS), Chats list rows
-      BlueskyChatAdapter.swift      # Bluesky chat adapter: history, polling, send, reactions, read state
+      BlueskyChat.swift             # Bluesky chat.bsky.convo models and calls (proxied through the PDS), facets, Chats list rows
+      BlueskyChatAdapter.swift      # Bluesky chat adapter: history, polling, send, replies, groups (system messages, members, lock), post forwarding, reactions, read state
       DiscordModels.swift           # Discord REST/gateway payloads, snowflakes, permission bits
       DiscordClient.swift           # Discord REST client (web client headers) and DiscordGateway: READY state, live events
       DiscordChat.swift             # Discord text tokens (mentions, emoji, channels) and DiscordChatList (Chats rows)

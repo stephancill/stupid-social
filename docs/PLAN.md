@@ -171,9 +171,10 @@ Observed X behavior:
 ### Bluesky Chat
 
 - Bluesky chats (DMs) appear on the Chats screen when Bluesky is connected: the newest 50 accepted chats with their latest message, time and unread count. Message requests are left out, and chats muted in Bluesky show a gray badge.
-- Opening a chat shows its history (older pages load on scroll) and new messages polled while it is open. The user can send text messages and add or remove reactions. Reading moves Bluesky's read state, so the chat is read in Bluesky's own apps too. Shared posts show as cards that open the post.
+- Opening a chat shows its history (older pages load on scroll) and new messages polled while it is open. The user can send text messages (links and @mentions work in Bluesky's own apps), reply to messages and add or remove reactions. Reading moves Bluesky's read state, so the chat is read in Bluesky's own apps too. Shared posts show as cards that open the post, and forwarding one to another Bluesky chat shares the post again.
+- Group chats show their name, who sent each message, group events (members added, removed or leaving, renames, locks) and, in their details, every member. A locked group can only be read.
 - Chat needs the `transition:chat.bsky` OAuth scope, so accounts connected before chat support must sign in to Bluesky again; until then the Chats screen says so.
-- Not supported: message requests, starting chats, and sending posts or links as embeds (Bluesky chat has no replies or attachments).
+- Not supported: message requests, starting chats or groups, managing groups, deleting messages (Bluesky only hides them for the user) and attachments (Bluesky chat has none).
 
 ### Discord Chat
 

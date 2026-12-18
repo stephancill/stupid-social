@@ -5,10 +5,23 @@ import Foundation
 // `transition:chat.bsky` scope, which sessions signed in before chat support lack.
 
 struct BlueskyChatMember: Codable {
+    /// `chat.bsky.actor.defs#groupConvoMember` and the other kinds: a group member's role.
+    struct Kind: Codable {
+        let type: String?
+        /// `owner` or `standard`.
+        let role: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "$type"
+            case role
+        }
+    }
+
     let did: String
     let handle: String?
     let displayName: String?
     let avatar: URL?
+    let kind: Kind?
 
     /// Deleted accounts come back with the handle `missing.invalid` (observed 2026-10-29).
     var name: String {
@@ -19,41 +32,159 @@ struct BlueskyChatMember: Codable {
 
 /// A conversation (`chat.bsky.convo.defs#convoView`).
 struct BlueskyConvo: Decodable {
+    /// `#directConvo` or `#groupConvo`, with a group's name, size and lock.
+    struct Kind: Decodable {
+        let type: String?
+        let name: String?
+        let memberCount: Int?
+        /// `unlocked`, `locked` or `locked-permanently`; nobody can send to a locked group.
+        let lockStatus: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "$type"
+            case name, memberCount, lockStatus
+        }
+    }
+
     let id: String
+    /// A one-to-one chat's two members; for a group only some of them (the first few, the viewer, the last sender),
+    /// with the whole list from `getConvoMembers`.
     let members: [BlueskyChatMember]
     let lastMessage: BlueskyChatMessage?
     let muted: Bool?
     /// `accepted`, or `request` for message requests.
     let status: String?
     let unreadCount: Int
+    let kind: Kind?
 
     func others(viewerDid: String) -> [BlueskyChatMember] {
         members.filter { $0.did != viewerDid }
     }
 
     func isGroup(viewerDid: String) -> Bool {
-        others(viewerDid: viewerDid).count > 1
+        kind?.type == "chat.bsky.convo.defs#groupConvo" || others(viewerDid: viewerDid).count > 1
     }
 
+    /// A group's name, else the other members' names.
     func title(viewerDid: String) -> String {
+        if let name = kind?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
         let names = others(viewerDid: viewerDid).map(\.name)
         return names.isEmpty ? "Chat" : names.joined(separator: ", ")
+    }
+
+    /// Whether the viewer can't send, such as a group its owner locked.
+    var isLocked: Bool {
+        kind?.lockStatus.map { $0 != "unlocked" } ?? false
     }
 
     /// The oldest unread message's time, just before it, from `unreadCount` and a page of messages (newest first);
     /// the newest message's when nothing is unread.
     func readPosition(messages: [BlueskyChatMessage], viewerDid: String) -> Date? {
         guard unreadCount > 0 else { return messages.first?.sentAt }
-        let fromOthers = messages.filter { $0.sender.did != viewerDid && !$0.isDeleted }
+        let fromOthers = messages.filter { $0.isFromOthers(viewerDid: viewerDid) }
         guard unreadCount <= fromOthers.count else { return nil }
         return fromOthers[unreadCount - 1].sentAt.addingTimeInterval(-0.001)
     }
 }
 
-/// A message (`#messageView`) or a deleted one (`#deletedMessageView`).
+/// A message (`#messageView`), a deleted one (`#deletedMessageView`), or a group's system message
+/// (`#systemMessageView`: someone added, removed, joined or left, the group renamed or locked), which has no sender.
 struct BlueskyChatMessage: Codable {
     struct Sender: Codable {
         let did: String
+    }
+
+    /// `app.bsky.richtext.facet`: a mention, link or tag over part of the text, by UTF-8 byte offsets.
+    struct Facet: Codable {
+        struct Index: Codable {
+            let byteStart: Int
+            let byteEnd: Int
+        }
+
+        struct Feature: Codable {
+            let type: String?
+            let did: String?
+            let uri: String?
+
+            enum CodingKeys: String, CodingKey {
+                case type = "$type"
+                case did, uri
+            }
+        }
+
+        let index: Index
+        let features: [Feature]
+    }
+
+    /// The message a reply answers (`#messageView`, `#deletedMessageView`, or `#messageBeforeUserJoinedGroupView`
+    /// when it's from before the viewer joined the group, without an id).
+    struct Reply: Codable {
+        let type: String?
+        let id: String?
+        let text: String?
+        let sender: Sender?
+        let sentAt: Date?
+        let embed: Embed?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "$type"
+            case id, text, sender, sentAt, embed
+        }
+
+        var isDeleted: Bool {
+            type == "chat.bsky.convo.defs#deletedMessageView"
+        }
+    }
+
+    /// A system message's event (`#systemMessageData…`): who it's about and who did it.
+    struct SystemData: Codable {
+        let type: String?
+        let member: Sender?
+        let addedBy: Sender?
+        let removedBy: Sender?
+        let approvedBy: Sender?
+        let lockedBy: Sender?
+        let unlockedBy: Sender?
+        let oldName: String?
+        let newName: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "$type"
+            case member, addedBy, removedBy, approvedBy, lockedBy, unlockedBy, oldName, newName
+        }
+
+        /// What happened, as a line in the chat; `name` gives a DID's name.
+        func text(name: (String) -> String) -> String {
+            let member = member.map { name($0.did) } ?? "Someone"
+            switch type?.split(separator: "#").last {
+            case "systemMessageDataAddMember":
+                return addedBy.map { "\(name($0.did)) added \(member)" } ?? "\(member) was added"
+            case "systemMessageDataRemoveMember":
+                return removedBy.map { "\(name($0.did)) removed \(member)" } ?? "\(member) was removed"
+            case "systemMessageDataMemberJoin":
+                return "\(member) joined"
+            case "systemMessageDataMemberLeave":
+                return "\(member) left"
+            case "systemMessageDataLockConvo":
+                return lockedBy.map { "\(name($0.did)) locked the group" } ?? "The group was locked"
+            case "systemMessageDataLockConvoPermanently":
+                return lockedBy.map { "\(name($0.did)) locked the group for good" } ?? "The group was locked for good"
+            case "systemMessageDataUnlockConvo":
+                return unlockedBy.map { "\(name($0.did)) unlocked the group" } ?? "The group was unlocked"
+            case "systemMessageDataEditGroup":
+                return newName.map { "The group was renamed \"\($0)\"" } ?? "The group was changed"
+            case "systemMessageDataCreateJoinLink":
+                return "An invite link was made"
+            case "systemMessageDataEditJoinLink":
+                return "The invite link was changed"
+            case "systemMessageDataEnableJoinLink":
+                return "The invite link was turned on"
+            case "systemMessageDataDisableJoinLink":
+                return "The invite link was turned off"
+            default:
+                return "The group changed"
+            }
+        }
     }
 
     struct Reaction: Codable {
@@ -79,12 +210,14 @@ struct BlueskyChatMessage: Codable {
             /// Such as `app.bsky.embed.record#viewRecord` or `#viewNotFound`.
             let type: String?
             let uri: String?
+            /// Sharing the post again (`app.bsky.embed.record`) takes it with its URI.
+            let cid: String?
             let author: Author?
             let value: Value?
 
             enum CodingKeys: String, CodingKey {
                 case type = "$type"
-                case uri, author, value
+                case uri, cid, author, value
             }
 
             /// `at://<did>/app.bsky.feed.post/<rkey>` as its bsky.app page.
@@ -102,23 +235,52 @@ struct BlueskyChatMessage: Codable {
     let type: String?
     let id: String
     let text: String?
-    let sender: Sender
+    /// `nil` for system messages.
+    let sender: Sender?
     let sentAt: Date
     var reactions: [Reaction]?
     let embed: Embed?
+    let facets: [Facet]?
+    let replyTo: Reply?
+    let data: SystemData?
 
     enum CodingKeys: String, CodingKey {
         case type = "$type"
-        case id, text, sender, sentAt, reactions, embed
+        case id, text, sender, sentAt, reactions, embed, facets, replyTo, data
     }
 
     var isDeleted: Bool {
         type == "chat.bsky.convo.defs#deletedMessageView"
     }
 
-    /// One line for the Chats list.
-    var preview: String {
+    var isSystem: Bool {
+        type == "chat.bsky.convo.defs#systemMessageView"
+    }
+
+    /// Someone else's message, which counts toward the unread count.
+    func isFromOthers(viewerDid: String?) -> Bool {
+        guard let sender, !isDeleted, !isSystem else { return false }
+        return sender.did != viewerDid
+    }
+
+    /// The mentions in the text as UTF-16 ranges, from the facets' UTF-8 byte offsets.
+    var mentions: [(range: NSRange, did: String)] {
+        guard let text, let facets else { return [] }
+        let utf8 = Array(text.utf8)
+        return facets.compactMap { facet in
+            guard let did = facet.features.first(where: { $0.type == "app.bsky.richtext.facet#mention" })?.did,
+                  facet.index.byteStart >= 0, facet.index.byteStart < facet.index.byteEnd, facet.index.byteEnd <= utf8.count,
+                  let before = String(bytes: utf8[..<facet.index.byteStart], encoding: .utf8),
+                  let mention = String(bytes: utf8[facet.index.byteStart ..< facet.index.byteEnd], encoding: .utf8)
+            else { return nil }
+            return (NSRange(location: before.utf16.count, length: mention.utf16.count), did)
+        }
+    }
+
+    /// One line for the Chats list; `name` gives a DID's name for a system message.
+    func preview(name: (String) -> String = { $0 }) -> String {
         if isDeleted { return "Message deleted" }
+        if let data { return data.text(name: name) }
         let body = (text ?? "").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
         if !body.isEmpty { return body }
         return embed?.record == nil ? "Message" : "Shared a post"
@@ -153,6 +315,13 @@ struct BlueskyConvosPage: Decodable {
 /// Newest first.
 struct BlueskyMessagesPage: Decodable {
     let messages: BlueskyLossyList<BlueskyChatMessage>
+    let cursor: String?
+    /// Everyone who sent, reacted to or is named by the messages: a group's members beyond the chat's few.
+    let relatedProfiles: [BlueskyChatMember]?
+}
+
+struct BlueskyConvoMembersPage: Decodable {
+    let members: [BlueskyChatMember]
     let cursor: String?
 }
 
@@ -190,8 +359,42 @@ extension BlueskyClient {
         return try await chat("GET", "chat.bsky.convo.getMessages", query: query)
     }
 
-    func sendMessage(convoId: String, text: String) async throws -> BlueskyChatMessage {
-        try await chat("POST", "chat.bsky.convo.sendMessage", body: ["convoId": convoId, "message": ["text": text]])
+    /// Sends text with its link and mention facets, as a reply (`replyTo`, a message in the same chat) or sharing a
+    /// post (`app.bsky.embed.record`, by URI and CID).
+    func sendMessage(convoId: String, text: String, facets: [[String: Any]] = [], replyTo: String? = nil, post: (uri: String, cid: String)? = nil) async throws -> BlueskyChatMessage {
+        var message: [String: Any] = ["text": text]
+        if !facets.isEmpty { message["facets"] = facets }
+        if let replyTo { message["replyTo"] = ["messageId": replyTo] }
+        if let post { message["embed"] = ["$type": "app.bsky.embed.record", "record": ["uri": post.uri, "cid": post.cid]] }
+        return try await chat("POST", "chat.bsky.convo.sendMessage", body: ["convoId": convoId, "message": message])
+    }
+
+    /// Every member of a group, a page at a time (`getConvoMembers`, at most 100 a page).
+    func convoMembers(convoId: String) async throws -> [BlueskyChatMember] {
+        var members: [BlueskyChatMember] = []
+        var cursor: String?
+        repeat {
+            var query = ["convoId": convoId, "limit": "100"]
+            query["cursor"] = cursor
+            let page: BlueskyConvoMembersPage = try await chat("GET", "chat.bsky.convo.getConvoMembers", query: query)
+            members += page.members
+            cursor = page.members.isEmpty ? nil : page.cursor
+        } while cursor != nil && members.count < 1000
+        return members
+    }
+
+    /// `app.bsky.richtext.facet`s for the text, as bsky.app makes them: each http(s) link, and each `@handle` that
+    /// resolves to a DID. Offsets are UTF-8 bytes.
+    func facets(for text: String) async -> [[String: Any]] {
+        var facets: [[String: Any]] = []
+        for link in BlueskyRichText.links(in: text) {
+            facets.append(["index": ["byteStart": link.bytes.lowerBound, "byteEnd": link.bytes.upperBound], "features": [["$type": "app.bsky.richtext.facet#link", "uri": link.url]]])
+        }
+        for mention in BlueskyRichText.mentions(in: text) {
+            guard let did = try? await resolveHandle(mention.handle) else { continue }
+            facets.append(["index": ["byteStart": mention.bytes.lowerBound, "byteEnd": mention.bytes.upperBound], "features": [["$type": "app.bsky.richtext.facet#mention", "did": did]]])
+        }
+        return facets.sorted { (($0["index"] as? [String: Int])?["byteStart"] ?? 0) < (($1["index"] as? [String: Int])?["byteStart"] ?? 0) }
     }
 
     func markConvoRead(convoId: String, messageId: String) async throws {
@@ -234,6 +437,36 @@ extension BlueskyClient {
     }
 }
 
+/// Links and mentions in text a user writes, found as bsky.app's rich text does, by UTF-8 byte range.
+enum BlueskyRichText {
+    static func links(in text: String) -> [(bytes: Range<Int>, url: String)] {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return detector.matches(in: text, range: range).compactMap { match in
+            guard let url = match.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  let bytes = byteRange(match.range, in: text)
+            else { return nil }
+            return (bytes, url.absoluteString)
+        }
+    }
+
+    /// `@handle` at the start, after a space or an opening parenthesis; a handle has a dot (`alice.bsky.social`).
+    static func mentions(in text: String) -> [(bytes: Range<Int>, handle: String)] {
+        guard let pattern = try? NSRegularExpression(pattern: #"(?:^|[\s(])(@([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+))"#) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return pattern.matches(in: text, range: range).compactMap { match in
+            guard let bytes = byteRange(match.range(at: 1), in: text), let handle = Range(match.range(at: 2), in: text) else { return nil }
+            return (bytes, String(text[handle]).lowercased())
+        }
+    }
+
+    private static func byteRange(_ range: NSRange, in text: String) -> Range<Int>? {
+        guard let range = Range(range, in: text) else { return nil }
+        let start = text[..<range.lowerBound].utf8.count
+        return start ..< start + text[range].utf8.count
+    }
+}
+
 extension BlueskyClient: ChatListProvider {
     public var chatNetwork: ChatNetwork {
         .bluesky
@@ -249,12 +482,16 @@ extension BlueskyClient: ChatListProvider {
         let isGroup = convo.isGroup(viewerDid: viewerDid)
         var preview: String?
         if let last = convo.lastMessage {
-            if last.sender.did == viewerDid {
-                preview = "You: \(last.preview)"
-            } else if isGroup, let sender = convo.members.first(where: { $0.did == last.sender.did }) {
-                preview = "\(sender.name): \(last.preview)"
+            let name = { (did: String) in did == viewerDid ? "You" : convo.members.first { $0.did == did }?.name ?? "Someone" }
+            let text = last.preview(name: name)
+            if last.isSystem {
+                preview = text
+            } else if last.sender?.did == viewerDid {
+                preview = "You: \(text)"
+            } else if isGroup, let sender = convo.members.first(where: { $0.did == last.sender?.did }) {
+                preview = "\(sender.name): \(text)"
             } else {
-                preview = last.preview
+                preview = text
             }
         }
         return ChatSummary(
