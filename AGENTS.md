@@ -125,8 +125,8 @@ Sources/
       BlueskyChatAdapter.swift      # Bluesky chat adapter: history, polling, send, reactions, read state
       DiscordModels.swift           # Discord REST/gateway payloads, snowflakes, permission bits
       DiscordClient.swift           # Discord REST client (web client headers) and DiscordGateway: READY state, live events
-      DiscordChat.swift             # Discord text tokens (mentions, emoji, channels) and DiscordChatList (Chats rows)
-      DiscordChatAdapter.swift      # Discord channel and thread adapter: history, live events, send (files, stickers), replies, edit, delete, reactions, typing, read state
+      DiscordChat.swift             # Discord text tokens (mentions, emoji, channels; editable text) and DiscordChatList (Chats rows, closed chats' live changes)
+      DiscordChatAdapter.swift      # Discord channel and thread adapter: history, live events, send (files, albums, videos, stickers), buttons, replies, edit, delete, reactions, typing, read state
       LinkedInClient.swift          # LinkedIn web client: cookies, Voyager REST (me, notification cards), messenger GraphQL reads and Rest.li actions
       LinkedInModels.swift          # LinkedIn messenger models, notification cards and the normalized-JSON parser
       LinkedInNotificationSource.swift # LinkedIn Notifications tab cards as feed items

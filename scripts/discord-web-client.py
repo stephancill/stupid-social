@@ -4,7 +4,9 @@
 Dependency-free. Sends what discord.com's web client sends: the Authorization
 header, a Chrome user agent and X-Super-Properties (observed 2026-11-07,
 client_build_number 667580). The token comes from DISCORD_TOKEN in the
-environment or .env.local; it is never printed.
+environment or .env.local, else from the booted simulator's Discord account
+(scripts/sim_keychain.py; SIM_UDID and DISCORD_ACCOUNT_ID choose); it is never
+printed.
 
 Message text from other people is never printed: messages show their author
 id, length and attachment/embed counts. --show-text prints text only for
@@ -35,7 +37,7 @@ Examples:
   scripts/discord-web-client.py forum-threads --channel 456 # a forum's newest posts
   scripts/discord-web-client.py stickers                    # standard packs and guild stickers by format
   scripts/discord-web-client.py profile --user 123 [--shape]
-  scripts/discord-web-client.py upload --channel 456 --expect-name probe --file photo.png [--text "hi"]
+  scripts/discord-web-client.py upload --channel 456 --expect-name probe --file photo.png [--file clip.mp4 ...] [--text "hi"]
   scripts/discord-web-client.py send-sticker --channel 456 --expect-name probe --sticker 789
   scripts/discord-web-client.py open-dm --user 123           # the DM with a user, created if needed (no message)
   scripts/discord-web-client.py forward --from-channel 456 --message 789 --to-channel 456 --expect-name probe
@@ -105,11 +107,22 @@ def env(name: str) -> str | None:
     return None
 
 
+_token: str | None = None
+
+
 def token() -> str:
-    value = env("DISCORD_TOKEN")
-    if not value:
-        raise SystemExit("Set DISCORD_TOKEN in the environment or .env.local")
-    return value
+    """DISCORD_TOKEN, else the booted simulator's Discord account (SIM_UDID picks one of several booted)."""
+    global _token
+    if _token is None:
+        _token = env("DISCORD_TOKEN")
+        if not _token:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import sim_keychain
+
+            _token = sim_keychain.load_credentials("discord", env("DISCORD_ACCOUNT_ID")).get("token")
+        if not _token:
+            raise SystemExit("Set DISCORD_TOKEN in the environment or .env.local, or add a Discord account in the simulator")
+    return _token
 
 
 def super_properties() -> dict[str, Any]:
@@ -435,7 +448,10 @@ def cmd_send(args: argparse.Namespace) -> Any:
 def cmd_edit(args: argparse.Namespace) -> Any:
     guard(args.channel, args.expect_name)
     message = api("PATCH", f"/channels/{args.channel}/messages/{args.message}", {"content": args.text})
-    return {"id": message["id"], "edited_timestamp": message.get("edited_timestamp")}
+    result = {"id": message["id"], "edited_timestamp": message.get("edited_timestamp")}
+    if args.shape:
+        result["shape"] = shape(message)
+    return result
 
 
 def cmd_delete(args: argparse.Namespace) -> Any:
@@ -562,25 +578,36 @@ def cmd_stickers(args: argparse.Namespace) -> Any:
 
 
 def cmd_upload(args: argparse.Namespace) -> Any:
-    """The web client's upload: reserve an upload URL, PUT the bytes there, then post a message naming it."""
+    """The web client's upload: reserve an upload URL per file, PUT the bytes there, then post one message naming
+    them all (several files make one message, as the web client sends an album)."""
     guard(args.channel, args.expect_name)
-    path = Path(args.file)
-    data = path.read_bytes()
-    reserved = api("POST", f"/channels/{args.channel}/attachments", {"files": [{"filename": path.name, "file_size": len(data), "id": "0", "is_clip": False}]})
-    attachment = reserved["attachments"][0]
-    put = urllib.request.Request(attachment["upload_url"], data=data, method="PUT", headers={"Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream", "User-Agent": USER_AGENT})
-    with urllib.request.urlopen(put, timeout=60) as response:
-        put_status = response.status
+    paths = [Path(f) for f in args.file]
+    datas = [path.read_bytes() for path in paths]
+    files = [{"filename": path.name, "file_size": len(data), "id": str(index), "is_clip": False} for index, (path, data) in enumerate(zip(paths, datas))]
+    reserved = api("POST", f"/channels/{args.channel}/attachments", {"files": files})
+    put_statuses = []
+    for slot in reserved["attachments"]:
+        index = int(slot["id"])
+        content_type = mimetypes.guess_type(paths[index].name)[0] or "application/octet-stream"
+        put = urllib.request.Request(slot["upload_url"], data=datas[index], method="PUT", headers={"Content-Type": content_type, "User-Agent": USER_AGENT})
+        with urllib.request.urlopen(put, timeout=120) as response:
+            put_statuses.append(response.status)
     body = {
         "content": args.text or "",
         "nonce": str((int(time.time() * 1000) - 1420070400000) << 22),
         "channel_id": args.channel,
         "type": 0,
         "sticker_ids": [],
-        "attachments": [{"id": "0", "filename": path.name, "uploaded_filename": attachment["upload_filename"]}],
+        "attachments": [{"id": slot["id"], "filename": paths[int(slot["id"])].name, "uploaded_filename": slot["upload_filename"]} for slot in reserved["attachments"]],
     }
     message = api("POST", f"/channels/{args.channel}/messages", body)
-    return {"reserve_keys": sorted(attachment.keys()), "put_status": put_status, "id": message["id"], "attachments": [a.get("content_type") for a in message.get("attachments", [])]}
+    return {
+        "reserve_keys": sorted(reserved["attachments"][0].keys()),
+        "reserved_ids": [slot["id"] for slot in reserved["attachments"]],
+        "put_status": put_statuses,
+        "id": message["id"],
+        "attachments": [{"content_type": a.get("content_type"), "width": a.get("width"), "height": a.get("height"), "keys": sorted(a.keys())} for a in message.get("attachments", [])],
+    }
 
 
 def nonce() -> str:
@@ -698,6 +725,8 @@ def main() -> None:
             p.add_argument("--message", required=True)
         if name == "send":
             p.add_argument("--reply-to")
+        if name == "edit":
+            p.add_argument("--shape", action="store_true", help="The edited message's JSON shape")
         if name == "react":
             p.add_argument("--emoji", required=True)
             p.add_argument("--remove", action="store_true")
@@ -727,7 +756,7 @@ def main() -> None:
     p = sub.add_parser("upload")
     p.add_argument("--channel", required=True)
     p.add_argument("--expect-name", required=True)
-    p.add_argument("--file", required=True)
+    p.add_argument("--file", required=True, action="append", help="Repeat for several files in one message (up to 10)")
     p.add_argument("--text")
     p = sub.add_parser("send-sticker")
     p.add_argument("--channel", required=True)

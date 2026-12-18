@@ -185,6 +185,17 @@ final class DiscordChatTests: XCTestCase {
         XCTAssertEqual(DiscordText.outgoing("call 0123456789"), "call 0123456789", "only @-prefixed ids")
     }
 
+    /// Editing shows tokens the way they read and sends them back as Discord's tokens, so an edit keeps them.
+    func testEditableTextKeepsTokens() {
+        let content = "hi <@!\(friend)> in <#\(general)> <#300000000000000077> <@&\(modRole)> <:wave:500000000000000001> <a:spin:500000000000000002> at <t:1793000000:R>"
+        let (text, tokens) = DiscordText.editable(content, context: DiscordText.Context(channelNames: [general: "general"], roleNames: [modRole: "Mods"]))
+        XCTAssertEqual(text, "hi @\(friend) in #general <#300000000000000077> @Mods :wave: :spin: at <t:1793000000:R>")
+        XCTAssertEqual(
+            DiscordText.outgoing(text + " :wave: #general-chat", tokens: tokens),
+            "hi <@\(friend)> in <#\(general)> <#300000000000000077> <@&\(modRole)> <:wave:500000000000000001> <a:spin:500000000000000002> at <t:1793000000:R> <:wave:500000000000000001> #general-chat",
+        )
+    }
+
     // MARK: Adapter
 
     func testAdapterMapsLiveMessages() async throws {
@@ -220,7 +231,7 @@ final class DiscordChatTests: XCTestCase {
         XCTAssertTrue(sent.isMarkdown)
         XCTAssertEqual(sent.text, "**nice** :500000000000000001:")
         XCTAssertEqual(sent.replyToId, first)
-        XCTAssertEqual(adapter.editableText(of: sent), "**nice** :500000000000000001:")
+        XCTAssertEqual(adapter.editableText(of: sent), "**nice** :wave:", "the composer shows no emoji images")
         XCTAssertNil(adapter.editableText(of: photo), "someone else's")
         XCTAssertTrue(chat.messages[2].sender.isSystem, "a join is a system message")
 
@@ -284,6 +295,89 @@ final class DiscordChatTests: XCTestCase {
         XCTAssertEqual(restored.render(records).messages.map(\.text), ["hello"])
         XCTAssertFalse(restored.info.showsSenderNames, "a DM")
         XCTAssertEqual(restored.info.subtitle, "@friend")
+    }
+
+    /// Reactions and deletes from others, the user's own reactions from another device (and the echo of a toggle
+    /// here, already shown), bulk deletes and a moderator clearing reactions.
+    func testLiveReactionsAndDeletes() async throws {
+        let gateway = try gateway(readyJSON())
+        let adapter = DiscordChatAdapter(gateway: gateway, channelId: dm, title: "friend")
+        let chat = try StoredChat(adapter)
+        await adapter.startFollowing()
+        let first = snowflake(6000)
+        let second = snowflake(6100)
+        let third = snowflake(6200)
+        for id in [first, second, third] {
+            dispatch(gateway, "MESSAGE_CREATE", message(id, channel: dm, author: friend, authorName: "friend", content: "m"))
+        }
+        func reaction(_ name: String, _ user: String, _ message: String, emoji: String = "👍") {
+            dispatch(gateway, name, #"{"user_id": "\#(user)", "type": 0, "message_id": "\#(message)", "emoji": {"name": "\#(emoji)", "id": null}, "channel_id": "\#(dm)", "burst": false}"#)
+        }
+        reaction("MESSAGE_REACTION_ADD", friend, first)
+        XCTAssertEqual(chat.reactions[first], [ChatReaction(emoji: "👍", count: 1, includesYou: false)])
+        reaction("MESSAGE_REACTION_ADD", me, first)
+        XCTAssertEqual(chat.reactions[first], [ChatReaction(emoji: "👍", count: 2, includesYou: true)], "the user's own, from another device")
+        reaction("MESSAGE_REACTION_ADD", me, first)
+        XCTAssertEqual(chat.reactions[first], [ChatReaction(emoji: "👍", count: 2, includesYou: true)], "an echo of what shows changes nothing")
+        reaction("MESSAGE_REACTION_REMOVE", me, first)
+        XCTAssertEqual(chat.reactions[first], [ChatReaction(emoji: "👍", count: 1, includesYou: false)])
+        reaction("MESSAGE_REACTION_ADD", friend, first, emoji: "🔥")
+        dispatch(gateway, "MESSAGE_REACTION_REMOVE_EMOJI", #"{"channel_id": "\#(dm)", "message_id": "\#(first)", "emoji": {"name": "👍", "id": null}}"#)
+        XCTAssertEqual(chat.reactions[first], [ChatReaction(emoji: "🔥", count: 1, includesYou: false)])
+        dispatch(gateway, "MESSAGE_REACTION_REMOVE_ALL", #"{"channel_id": "\#(dm)", "message_id": "\#(first)"}"#)
+        XCTAssertNil(chat.reactions[first])
+
+        dispatch(gateway, "MESSAGE_DELETE_BULK", #"{"ids": ["\#(second)", "\#(third)"], "channel_id": "\#(dm)"}"#)
+        XCTAssertEqual(chat.messages.map(\.id), [first])
+        adapter.stopFollowing()
+    }
+
+    /// Edits, deletes and reactions to a chat that isn't open go to its stored messages, so it opens on them
+    /// without fetching; the row's preview follows an edit or delete of the latest message. An open chat stores
+    /// its own.
+    func testClosedChatsKeepUpWithLiveChanges() async throws {
+        let gateway = try gateway(readyJSON())
+        let store = try ChatStore(url: FileManager.default.temporaryDirectory.appending(path: "DiscordList-\(UUID().uuidString).sqlite"))
+        let list = DiscordChatList(gateway: gateway, accountId: "discord-a", chatList: nil, store: { store })
+        let chatKey = "discord-a|discord:\(dm)"
+        let older = snowflake(6000)
+        let latest = snowflake(6100)
+        let page = [latest, older].map { message($0, channel: dm, author: friend, authorName: "friend", content: "before") }
+        let messages = try page.map { try JSONDecoder.discord.decode(DiscordMessage.self, from: Data($0.utf8)) }
+        try store.apply(ChatPage(records: messages.map(DiscordChatAdapter.record), earlier: nil), for: .newest, chatKey: chatKey)
+        for message in messages.reversed() {
+            dispatch(gateway, "MESSAGE_CREATE", self.message(message.id, channel: dm, author: friend, authorName: "friend", content: "before"))
+        }
+
+        dispatch(gateway, "MESSAGE_UPDATE", message(latest, channel: dm, author: friend, authorName: "friend", content: "after", extra: #", "edited_timestamp": "2026-11-07T10:01:00+00:00""#).replacingOccurrences(of: #""edited_timestamp": null, "#, with: ""))
+        dispatch(gateway, "MESSAGE_REACTION_ADD", #"{"user_id": "\#(friend)", "message_id": "\#(older)", "emoji": {"name": "👍", "id": null}, "channel_id": "\#(dm)"}"#)
+        let adapter = DiscordChatAdapter(gateway: gateway, channelId: dm, title: "friend")
+        adapter.history = ChatHistory(store: store, chatKey: chatKey)
+        var rendering = try adapter.render(store.window(chatKey: chatKey, at: .newest(count: 10)).records)
+        XCTAssertEqual(rendering.messages.map(\.text), ["before", "after"])
+        XCTAssertTrue(rendering.messages[1].isEdited)
+        XCTAssertEqual(rendering.reactions[older], [ChatReaction(emoji: "👍", count: 1, includesYou: false)])
+        XCTAssertEqual(try list.summary(XCTUnwrap(gateway.channel(id: dm))).preview, "after")
+
+        await adapter.startFollowing()
+        dispatch(gateway, "MESSAGE_REACTION_ADD", #"{"user_id": "\#(friend)", "message_id": "\#(older)", "emoji": {"name": "👍", "id": null}, "channel_id": "\#(dm)"}"#)
+        rendering = try adapter.render(store.window(chatKey: chatKey, at: .newest(count: 10)).records)
+        XCTAssertEqual(rendering.reactions[older], [ChatReaction(emoji: "👍", count: 2, includesYou: false)], "counted once, by the open chat")
+        adapter.stopFollowing()
+
+        dispatch(gateway, "MESSAGE_DELETE", #"{"id": "\#(latest)", "channel_id": "\#(dm)"}"#)
+        XCTAssertEqual(try store.window(chatKey: chatKey, at: .newest(count: 10)).records.map(\.id), [older])
+        XCTAssertEqual(try list.summary(XCTUnwrap(gateway.channel(id: dm))).preview, "before")
+    }
+
+    /// Link buttons open their URL; buttons that would send an interaction show dimmed.
+    func testComponentsBecomeButtons() throws {
+        let json = #"[{"type": 1, "components": [{"type": 2, "style": 5, "label": "Docs", "url": "https://example.com/docs"}, {"type": 2, "style": 1, "label": "Vote", "emoji": {"name": "✅", "id": null}, "custom_id": "vote"}]}, {"type": 1, "components": [{"type": 3, "custom_id": "menu", "options": []}]}]"#
+        let components = try JSONDecoder.discord.decode([DiscordComponent].self, from: Data(json.utf8))
+        XCTAssertEqual(DiscordChatAdapter.buttons(components), try [[
+            ChatMessageButton(id: "0.0", title: "Docs", action: .link(XCTUnwrap(URL(string: "https://example.com/docs")))),
+            ChatMessageButton(id: "vote", title: "✅ Vote", action: .unsupported),
+        ]])
     }
 
     // MARK: Threads and forums
@@ -410,6 +504,39 @@ final class DiscordChatTests: XCTestCase {
         XCTAssertEqual(stickerBody["sticker_ids"] as? [String], ["600000000000000001"])
         XCTAssertEqual((stickerBody["message_reference"] as? [String: Any])?["message_id"] as? String, sentId)
         adapter.stopFollowing()
+    }
+
+    /// Several files go as one message, as the probe's `upload` with several files sent (observed 2026-12-18).
+    func testAlbumUploadsEveryFileThenSendsOneMessage() async throws {
+        DiscordURLProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DiscordURLProtocol.self]
+        let gateway = try gateway(readyJSON(), session: URLSession(configuration: configuration))
+        let adapter = DiscordChatAdapter(gateway: gateway, channelId: dm, title: "friend")
+        let sentJSON = message(snowflake(9900), channel: dm, author: me, authorName: "me", content: "")
+        let dm = dm
+        DiscordURLProtocol.handler = { request, _ in
+            switch (request.httpMethod ?? "", request.url?.host() ?? "") {
+            case ("POST", "discord.com") where request.url?.path() == "/api/v9/channels/\(dm)/attachments":
+                (200, #"{"attachments": [{"id": 0, "upload_url": "https://uploads.example/0", "upload_filename": "u/0"}, {"id": 1, "upload_url": "https://uploads.example/1", "upload_filename": "u/1"}]}"#)
+            case ("PUT", "uploads.example"):
+                (200, "")
+            default:
+                (200, sentJSON)
+            }
+        }
+        _ = try await adapter.send(ChatOutgoing(text: "", attachments: [
+            ChatAttachment(data: Data("PNG".utf8), mimeType: "image/png", filename: "a.png", isImage: true),
+            ChatAttachment(data: Data("MP4!".utf8), mimeType: "video/mp4", filename: "b.mp4", isImage: false),
+        ], replyToId: nil))
+        XCTAssertEqual(DiscordURLProtocol.requests.map(\.method), ["POST", "PUT", "PUT", "POST"])
+        XCTAssertEqual(DiscordURLProtocol.requests[2].body, Data("MP4!".utf8))
+        let reserve = try XCTUnwrap(JSONSerialization.jsonObject(with: DiscordURLProtocol.requests[0].body) as? [String: Any])
+        XCTAssertEqual((reserve["files"] as? [[String: Any]])?.compactMap { $0["id"] as? String }, ["0", "1"])
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: DiscordURLProtocol.requests[3].body) as? [String: Any])
+        let attachments = try XCTUnwrap(sent["attachments"] as? [[String: Any]])
+        XCTAssertEqual(attachments.compactMap { $0["id"] as? String }, ["0", "1"])
+        XCTAssertEqual(attachments.compactMap { $0["uploaded_filename"] as? String }, ["u/0", "u/1"])
     }
 }
 
