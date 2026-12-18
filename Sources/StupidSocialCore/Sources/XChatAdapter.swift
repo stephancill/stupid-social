@@ -1,11 +1,11 @@
 import Foundation
 
 /// One X Chat conversation: decrypts its events, pages its history, follows new events from X's chat WebSocket
-/// (`XChatLiveFeed`), sends text, files, replies, edits and reactions, and moves the viewer's read marker as messages are read.
-/// Reactions, edits and deletes are events of their own, applied to the messages they name by sequence id.
-/// The user's messages show as seen once someone else's read marker passes them.
+/// (`XChatLiveFeed`), sends text, files and albums, replies, edits, deletes, reactions and typing, and moves the
+/// viewer's read marker as messages are read. Reactions, edits and deletes are events of their own, applied to the
+/// messages they name by sequence id. The user's messages show as seen once someone else's read marker passes them.
 @MainActor
-public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, ChatLiveUpdating, ChatReferenceResolving, ChatReadReceipts, ChatForwarding, ChatVoiceSending, ChatAudioPreviewing, ChatMuting, ChatArchiving, ChatProfileLinking {
+public final class XChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, ChatReactionSending, ChatLiveUpdating, ChatReferenceResolving, ChatReadReceipts, ChatForwarding, ChatVoiceSending, ChatAudioPreviewing, ChatMuting, ChatArchiving, ChatProfileLinking, ChatTyping, ChatMentioning, ChatAlbumSending, ChatVideoSending {
     public let network = ChatNetwork.x
     public let canReply = true
     public let acceptsAttachments = true
@@ -31,6 +31,8 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
     /// Stored messages that didn't decrypt and were tried again since the chat opened, so each is retried once.
     private var retriedUndecrypted: Set<String> = []
     private var people: [String: ChatUser] = [:]
+    /// User id → screen name, for mentions.
+    private var handles: [String: String] = [:]
     /// Sequence id → the text of its latest edit.
     private var editedTexts: [String: String] = [:]
     private var deletedIds: Set<String> = []
@@ -43,6 +45,12 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
     private var othersReadUntil: Int64 = 0
     private let liveFeed: XChatLiveFeed
     private var observation: UUID?
+    private var typingObservation: UUID?
+    /// Others typing, each until 5 s after their last typing event (dm-core's `TypingIndicatorRepoImpl`) or their
+    /// next message.
+    private var typingUsers: [(userId: String, expires: Date)] = []
+    private var typingExpiryTask: Task<Void, Never>?
+    private var typingSentAt: Date?
 
     public init(client: XChatClient, liveFeed: XChatLiveFeed, conversationId: String, title: String) {
         self.client = client
@@ -53,6 +61,17 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
 
     public var key: String {
         "x:\(conversationId)"
+    }
+
+    /// One-to-one conversation ids are the two user ids joined by a colon; groups' have none.
+    private var isGroup: Bool {
+        !conversationId.contains(":")
+    }
+
+    /// The viewer's own notes: a one-to-one conversation with themselves.
+    private var isSelfChat: Bool {
+        let ids = conversationId.split(separator: ":")
+        return ids.count == 2 && ids[0] == ids[1]
     }
 
     // MARK: State
@@ -67,6 +86,8 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
         let showsSenderNames: Bool
         let titleIsMemberNames: Bool
         let profileActor: NotificationActor?
+        /// Missing from states saved before mentions.
+        let handles: [String: String]?
     }
 
     public func restore(state data: Data) {
@@ -80,13 +101,14 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
         info.showsSenderNames = state.showsSenderNames
         info.titleIsMemberNames = state.titleIsMemberNames
         profileActor = state.profileActor
+        handles = state.handles ?? [:]
     }
 
     public func state() -> Data? {
         try? JSONEncoder().encode(State(
             people: people, viewerId: viewerId, readUntil: readUntil, othersReadUntil: othersReadUntil, title: info.title,
             subtitle: info.subtitle, showsSenderNames: info.showsSenderNames, titleIsMemberNames: info.titleIsMemberNames,
-            profileActor: profileActor,
+            profileActor: profileActor, handles: handles,
         ))
     }
 
@@ -206,6 +228,7 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
     private func apply(_ conversation: XChatConversationInfo) {
         for person in conversation.others {
             people[person.id] = ChatUser(id: person.id, name: person.name, avatarURL: person.avatarURL)
+            handles[person.id] = person.screenName
         }
         if let viewerId {
             people[viewerId] = ChatUser(id: viewerId, name: "You", avatarURL: nil)
@@ -237,17 +260,28 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
             case let .event(events):
                 let own = events.filter { $0.conversationId == self.conversationId }
                 if !own.isEmpty {
+                    for event in own where event.messageCreate != nil {
+                        setTyping(userId: event.senderId, isTyping: false)
+                    }
                     Task { await self.write(own) }
                 }
             case .catchUp:
                 onCatchUp?()
             }
         }
+        typingObservation = liveFeed.observeTyping { [weak self] typing in
+            guard let self, typing.conversationId == conversationId, typing.senderId != viewerId else { return }
+            setTyping(userId: typing.senderId, isTyping: true)
+        }
     }
 
     public func stopFollowing() {
         observation.map(liveFeed.connection.removeObserver)
         observation = nil
+        typingObservation.map(liveFeed.removeTypingObserver)
+        typingObservation = nil
+        typingUsers = []
+        typingExpiryTask?.cancel()
     }
 
     /// X answers with the stored event, which takes the sending copy's place. A reply quotes the message as
@@ -257,7 +291,10 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
             guard let event = events[id] else { throw SourceError.serviceError("The message you're replying to isn't loaded.") }
             return XChatReplyTarget(event: event, senderName: event.senderId == viewerId ? nil : people[event.senderId]?.name, text: editedTexts[id])
         }
-        let media: XChatOutgoingMedia? = if let attachment = message.attachment { await XChatOutgoingMedia(data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename, isImage: attachment.isImage) } else { nil }
+        var media: [XChatOutgoingMedia] = []
+        for attachment in message.attachments {
+            try await media.append(.attachment(data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename, isImage: attachment.isImage))
+        }
         let event = try await client.sendMessage(message.text, media: media, replyTo: replyTo, conversationId: conversationId, token: conversationToken)
         await write([event])
         return event.sequenceId
@@ -320,7 +357,7 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
         }
         let file = try await ChatVoiceFile.attachment(for: voice)
         let media = XChatOutgoingMedia(voiceNote: file.data, durationMillis: Int64((voice.duration * 1000).rounded()))
-        let event = try await client.sendMessage("", media: media, replyTo: replyTo, conversationId: conversationId, token: conversationToken)
+        let event = try await client.sendMessage("", media: [media], replyTo: replyTo, conversationId: conversationId, token: conversationToken)
         await write([event])
         return event.sequenceId
     }
@@ -347,6 +384,110 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
         guard let event = events[messageId] else { return }
         let edit = try await client.sendEdit(text, of: messageId, messageId: event.messageId, conversationId: conversationId, token: conversationToken)
         await write([edit])
+    }
+
+    // MARK: Deleting
+
+    /// As X's web client offers deleting for everyone: the user's encrypted messages, with no time limit, except
+    /// in their chat with themselves (where X only deletes for the user).
+    public func canDelete(_ message: ChatMessage) -> Bool {
+        guard !isSelfChat, let event = events[message.id], event.senderId == viewerId, event.messageCreate?[101] != nil,
+              !deletedIds.contains(message.id), case .some(.some(.message)) = entries[message.id]
+        else { return false }
+        return true
+    }
+
+    /// X answers without the delete event, so the newest page, which has it, is written.
+    public func delete(_ messageId: String) async throws {
+        try await client.deleteMessages([messageId], forEveryone: true, conversationId: conversationId)
+        let page = try await client.eventPage(conversationId: conversationId)
+        await write(page.events)
+    }
+
+    // MARK: Typing
+
+    public var typingNames: [String] {
+        typingUsers.compactMap { people[$0.userId]?.name ?? handles[$0.userId] }
+    }
+
+    /// At most one typing event every 2 s while the draft changes, as X's web client sends; X has no event for
+    /// stopping, so the other side's indication lapses.
+    public func draftDidChange(_ draft: String) {
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let typingSentAt, Date().timeIntervalSince(typingSentAt) < 2 { return }
+        typingSentAt = Date()
+        Task { [client, liveFeed, conversationId] in
+            guard let frame = try? await client.typingFrame(conversationId: conversationId) else { return }
+            try? await liveFeed.send(frame)
+        }
+    }
+
+    private func setTyping(userId: String, isTyping: Bool) {
+        let before = typingUsers.map(\.userId)
+        typingUsers.removeAll { $0.userId == userId }
+        if isTyping {
+            typingUsers.append((userId, Date().addingTimeInterval(5)))
+        }
+        if updateTypingNames() || before != typingUsers.map(\.userId) {
+            onChange?()
+        }
+    }
+
+    /// Drops lapsed indications, wakes again at the next one, and says whether anyone stopped.
+    private func updateTypingNames() -> Bool {
+        let count = typingUsers.count
+        typingUsers.removeAll { $0.expires <= Date() }
+        typingExpiryTask?.cancel()
+        if let next = typingUsers.map(\.expires).min() {
+            typingExpiryTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(next.timeIntervalSinceNow, 0.1)))
+                guard !Task.isCancelled, let self, updateTypingNames() else { return }
+                onChange?()
+            }
+        }
+        return typingUsers.count != count
+    }
+
+    // MARK: Mentions
+
+    /// Mentions are marked by position (`ChatMessage.mentions`), from X's entities.
+    public var mentionPattern: NSRegularExpression? {
+        nil
+    }
+
+    public var mentionNames: [String: String] {
+        [:]
+    }
+
+    /// A group's members whose name or screen name starts with the query, then whose name has a word that does.
+    /// Each is inserted as `@screen_name`, which sending marks as a mention as X's web client does.
+    public func mentionSuggestions(for query: String) -> [ChatUser] {
+        guard isGroup else { return [] }
+        let query = query.lowercased()
+        func rank(_ name: String, _ handle: String) -> Int? {
+            if query.isEmpty || name.lowercased().hasPrefix(query) || handle.lowercased().hasPrefix(query) { return 0 }
+            return name.lowercased().split(separator: " ").contains { $0.hasPrefix(query) } ? 1 : nil
+        }
+        return handles
+            .filter { $0.key != viewerId }
+            .compactMap { id, handle -> (ChatUser, Int)? in
+                let name = people[id]?.name ?? handle
+                return rank(name, handle).map { (ChatUser(id: handle, name: name, avatarURL: people[id]?.avatarURL), $0) }
+            }
+            .sorted { ($0.1, $0.0.name ?? "") < ($1.1, $1.0.name ?? "") }
+            .prefix(5)
+            .map(\.0)
+    }
+
+    /// Who a mention shows: the member with that screen name, or the screen name for anyone else.
+    private func mentions(_ ranges: [NSRange], in text: String) -> [ChatMessageMention] {
+        let utf16 = text.utf16.count
+        return ranges.compactMap { range in
+            guard range.location >= 0, range.location + range.length <= utf16 else { return nil }
+            let handle = String((text as NSString).substring(with: range).dropFirst())
+            let id = handles.first { $0.value.caseInsensitiveCompare(handle) == .orderedSame }?.key ?? handle
+            return ChatMessageMention(range: range, userId: id)
+        }
     }
 
     // MARK: Read position
@@ -391,10 +532,15 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
         let sorted = events.values.sorted { $0.sequence < $1.sequence }
         var edits: [String: String] = [:]
         var deleted: Set<String> = []
+        // Deleted only for the viewer (from another of their devices): gone, as on X.
+        var hidden: Set<String> = []
         // Target sequence id → (sender, emoji) pairs, applied in order so a removal undoes an earlier add.
         var reactionsByTarget: [String: [(sender: String, emoji: String)]] = [:]
         for event in sorted {
             deleted.formUnion(event.deletedSequenceIds)
+            if event.deletesForSelf, event.senderId == viewerId {
+                hidden.formUnion(event.deletedSequenceIds)
+            }
             guard event.messageCreate != nil, case let .some(.some(entry)) = entries[event.sequenceId] else { continue }
             switch entry {
             case let .edit(target, text):
@@ -413,7 +559,7 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
 
         var chatMessages: [ChatMessage] = []
         var references: [String: ChatMessage] = [:]
-        for event in sorted where event.messageCreate != nil {
+        for event in sorted where event.messageCreate != nil && !hidden.contains(event.sequenceId) {
             let isOwn = event.senderId == viewerId
             switch entries[event.sequenceId] {
             case let .some(.some(.message(contents))):
@@ -428,15 +574,19 @@ public final class XChatAdapter: ChatAdapter, ChatEditing, ChatReactionSending, 
                         isOwn: isOwnReply,
                     )
                 }
+                let text = deleted.contains(event.sequenceId) ? nil : edits[event.sequenceId] ?? contents.text ?? contents.forwardedText.flatMap { $0.isEmpty ? nil : $0 }
+                // An edit's mentions are where X's web client marks them: every @handle.
+                let mentionRanges = edits[event.sequenceId].map(XChatMentions.ranges(in:)) ?? (contents.text == nil ? [] : contents.mentions)
                 chatMessages.append(ChatMessage(
                     id: event.sequenceId,
                     sender: person(event.senderId),
                     timestamp: event.createdAt,
-                    text: deleted.contains(event.sequenceId) ? nil : edits[event.sequenceId] ?? contents.text ?? contents.forwardedText.flatMap { $0.isEmpty ? nil : $0 },
+                    text: text,
                     embeds: deleted.contains(event.sequenceId) ? [] : contents.attachments.map { embed($0, event: event) },
                     replyToId: contents.reply?.sequenceId,
                     isDeleted: deleted.contains(event.sequenceId),
                     isOwn: isOwn,
+                    mentions: text.map { mentions(mentionRanges, in: $0) } ?? [],
                     isEdited: edits[event.sequenceId] != nil,
                     // X records no original sender.
                     forwardedFrom: contents.isForwarded ? ChatForwardOrigin(name: nil) : nil,

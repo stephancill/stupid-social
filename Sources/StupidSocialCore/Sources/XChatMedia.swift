@@ -84,6 +84,27 @@ public struct XChatOutgoingMedia: Sendable {
         durationMillis = nil
     }
 
+    /// A composer attachment as X Chat sends it. Videos that aren't MPEG-4 (QuickTime from Photos and the camera,
+    /// often HEVC) are exported as H.264 MPEG-4 first, which every X client plays.
+    static func attachment(data: Data, mimeType: String, filename: String, isImage: Bool) async throws -> XChatOutgoingMedia {
+        guard mimeType.hasPrefix("video/"), mimeType != "video/mp4" else {
+            return await XChatOutgoingMedia(data: data, mimeType: mimeType, filename: filename, isImage: isImage)
+        }
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(filename)")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: output)
+        }
+        try data.write(to: source)
+        guard let session = AVAssetExportSession(asset: AVURLAsset(url: source), presetName: AVAssetExportPresetHighestQuality) else {
+            throw SourceError.serviceError("Couldn't convert this video for X.")
+        }
+        try await session.export(to: output, as: .mp4)
+        let name = ((filename as NSString).deletingPathExtension.isEmpty ? "video" : (filename as NSString).deletingPathExtension) + ".mp4"
+        return try await XChatOutgoingMedia(data: Data(contentsOf: output), mimeType: "video/mp4", filename: name, isImage: false)
+    }
+
     private static func pixelSize(of data: Data) -> (Int64?, Int64?) {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],

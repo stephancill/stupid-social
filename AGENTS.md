@@ -91,7 +91,7 @@ Sources/
       FeedService.swift             # Central feed orchestration across accounts
       ApronService.swift            # Apron server list, tokens, and signed-in sessions
       ApronLiveFeed.swift           # Foreground WebSocket per Apron server for realtime feed items
-      XChatLiveFeed.swift           # Foreground X Chat WebSocket: pushed events for open chats and the Chats list
+      XChatLiveFeed.swift           # Foreground X Chat WebSocket: pushed events for open chats and the Chats list; typing both ways
       LiveConnection.swift          # One foreground connection per account: lifecycle, reconnect backoff, observers, catch-up
       LinkedInLiveFeed.swift        # Foreground LinkedIn realtime stream (SSE): messages, reactions, typing, conversations
       InstagramLiveFeed.swift       # Foreground Instagram Direct realtime socket (gateway.instagram.com lightspeed): new messages, changed threads
@@ -148,7 +148,7 @@ Sources/
       XChatThrift.swift             # Thrift binary protocol values and coder for X Chat events
       XChatCrypto.swift             # X Chat crypto: ECIES key unwrap, XSalsa20-Poly1305 secretbox, franking, signing
       XChatClient.swift             # X Chat (encrypted X DMs): GraphQL inbox/history/send/read, replies, media upload, Juicebox key recovery
-      XChatAdapter.swift            # X Chat adapter: decrypted history, live events, send, reactions, read marker
+      XChatAdapter.swift            # X Chat adapter: decrypted history, live events, send (albums, videos), delete, typing, mentions, reactions, read marker
       XChatMedia.swift              # X Chat media: xchatmedia: URLs, the URLProtocol that downloads, decrypts and caches them; outgoing media metadata
       XPost.swift                   # X posts in every chat: TweetResultByRestId → XPost and its .post embed
       InstagramPost.swift           # Instagram posts in every chat: shortcode → media info → InstagramPost and its .post embed

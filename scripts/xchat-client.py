@@ -21,6 +21,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -223,7 +224,7 @@ class XChatClient:
 
     def send_message(self, conversation_id: str, expect_participant: str, message_text: str, reply_to: str | None = None) -> dict[str, Any]:
         preview = self.reply_preview(conversation_id, reply_to) if reply_to else None
-        contents = [(1, 11, message_text), (2, 15, (12, [])), (3, 15, (12, [])), (4, 12, preview), (7, 8, SENT_FROM_COMPOSER)]
+        contents = [(1, 11, message_text), (2, 15, (12, mention_entities(message_text))), (3, 15, (12, [])), (4, 12, preview), (7, 8, SENT_FROM_COMPOSER)]
         return self.send_entry(conversation_id, expect_participant, [(1, 12, contents)])
 
     def find_event(self, conversation_id: str, sequence_id: str, pages: int = 10) -> tuple[dict[int, Any], dict[str, bytes]]:
@@ -324,42 +325,50 @@ class XChatClient:
         }
 
     def send_media(
-        self, conversation_id: str, expect_participant: str, path: str, message_text: str | None, reply_to: str | None
+        self, conversation_id: str, expect_participant: str, paths: list[str], message_text: str | None, reply_to: str | None
     ) -> dict[str, Any]:
-        """Uploads one file and sends it as a message: `MediaAttachment` with the hash key, dimensions, type, the
-        encrypted size, filename, a fresh attachment id and the plaintext SHA-256."""
+        """Uploads files and sends them as one message: per file a `MediaAttachment` with the hash key, dimensions,
+        type, duration (videos, from ffprobe when installed), the encrypted size, filename, a fresh attachment id
+        and the plaintext SHA-256. Every upload goes under the message's id; franking covers the hashes in order.
+        X's composer takes up to `xchat_max_attachments_per_message` files (10, x.com featureSwitch, observed
+        2026-12-18)."""
         import hashlib
         import uuid
 
         keys = load_keys()
         state = self.checked_state(conversation_id, expect_participant, keys)
         version = max(state["keys"], key=int)
-        with open(path, "rb") as handle:
-            data = handle.read()
         message_id = str(uuid.uuid4())
-        upload = self.upload_media(conversation_id, message_id, state["keys"][version], data)
-        media_type = media_type_for(path)
-        width, height = image_size(path) if media_type in (1, 2) else (None, None)
-        digest = hashlib.sha256(data).digest()
-        attachment = [
-            (1, 11, upload["media_hash_key"]),
-            (2, 12, [(1, 10, width), (2, 10, height)] if width else None),
-            (3, 8, media_type),
-            (5, 10, upload["encrypted_bytes"]),
-            (6, 11, os.path.basename(path)),
-            (7, 11, str(uuid.uuid4())),
-            (11, 11, digest),
-        ]
+        attachments, digests, uploads = [], [], []
+        for path in paths:
+            with open(path, "rb") as handle:
+                data = handle.read()
+            upload = self.upload_media(conversation_id, message_id, state["keys"][version], data)
+            media_type = media_type_for(path)
+            width, height = image_size(path) if media_type in (1, 2) else video_size(path) if media_type == 3 else (None, None)
+            digest = hashlib.sha256(data).digest()
+            digests.append(digest)
+            attachments.append([(1, 12, [
+                (1, 11, upload["media_hash_key"]),
+                (2, 12, [(1, 10, width), (2, 10, height)] if width else None),
+                (3, 8, media_type),
+                (4, 10, video_duration_millis(path) if media_type == 3 else None),
+                (5, 10, upload["encrypted_bytes"]),
+                (6, 11, os.path.basename(path)),
+                (7, 11, str(uuid.uuid4())),
+                (11, 11, digest),
+            ])])
+            uploads.append({"media_type": media_type, "width": width, **{k: v for k, v in upload.items() if k != "media_hash_key"}})
         preview = self.reply_preview(conversation_id, reply_to) if reply_to else None
         contents = [
             (1, 11, message_text),
             (2, 15, (12, [])),
-            (3, 15, (12, [[(1, 12, attachment)]])),
+            (3, 15, (12, attachments)),
             (4, 12, preview),
             (7, 8, SENT_FROM_COMPOSER),
         ]
-        sent = self.send_entry(conversation_id, expect_participant, [(1, 12, contents)], message_id, [digest])
-        return {"upload": {k: v for k, v in upload.items() if k != "media_hash_key"}, "media_type": media_type, "width": width, **sent}
+        sent = self.send_entry(conversation_id, expect_participant, [(1, 12, contents)], message_id, digests)
+        return {"uploads": uploads, **sent}
 
     def send_voice(self, conversation_id: str, expect_participant: str, path: str, reply_to: str | None) -> dict[str, Any]:
         """A voice message as X's web client sends one (WebVoiceNoteRecorder, observed 2026-11-07): the recording
@@ -522,6 +531,68 @@ class XChatClient:
         response = self.mutation("SendMessageEventMutation", {"encoded_message_event": base64.b64encode(event).decode()})
         result = (response.get("data") or {}).get("xchat_send_message_event") or {}
         return {"errors": response.get("errors"), "error_code": result.get("error_code"), "returned_event": bool(result.get("encoded_message_event"))}
+
+    def typing(self, conversation_id: str, expect_participant: str, recording: bool, seconds: int) -> dict[str, Any]:
+        """X's web client (dm-core `TypingIndicatorSendHandler`, observed 2026-12-18): at most every 2 s while the
+        draft changes, a `MessageEvent` whose detail field 6 is `MessageTypingEvent {1 conversation_id,
+        2 activity_type (TYPING 1, RECORDING_VOICE_MESSAGE 2), 3 is_grok, 4 created_at_msec}`, sent on the chat
+        WebSocket as `Message {1 MessageEvent}` (only read, unread, pin and unpin events go through
+        SendMessageEventMutation, which answers InvalidRequest for typing). Unlike other events its signature
+        payload is key=value pairs: "MessageTypingEvent,sender_id=<id>,conversation_id=<id>,activity_type=TYPING,
+        created_at_msec=<ms>,message_id=<id>" (plus ",signature_version=<v>" from signature version 9).
+        Sends one, then summarizes the frames that arrive for `seconds`."""
+        import asyncio
+        import time
+        import uuid
+
+        import websockets
+
+        keys = load_keys()
+        self.checked_state(conversation_id, expect_participant, keys)
+        message_id = str(uuid.uuid4())
+        now = str(int(time.time() * 1000))
+        activity = "RECORDING_VOICE_MESSAGE" if recording else "TYPING"
+        payload = ",".join(
+            [
+                "MessageTypingEvent",
+                f"sender_id={keys['user_id']}",
+                f"conversation_id={conversation_id}",
+                f"activity_type={activity}",
+                f"created_at_msec={now}",
+                f"message_id={message_id}",
+            ]
+        )
+        event = [
+            (2, 11, message_id),
+            (3, 11, keys["user_id"]),
+            (4, 11, conversation_id),
+            (6, 11, now),
+            (7, 12, [(6, 12, [(1, 11, conversation_id), (2, 8, 2 if recording else 1), (4, 11, now)])]),
+            (9, 12, self.signature(keys, payload)),
+        ]
+        frame = encode_struct([(1, 12, event)])
+        token = self.socket_token()
+        frames: list[dict[str, Any]] = []
+
+        async def run() -> None:
+            headers = {"Origin": "https://x.com", "User-Agent": x_probe.APP_USER_AGENT}
+            async with websockets.connect(SOCKET_URL + token, additional_headers=headers, max_size=None) as socket:
+                await socket.send(frame)
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                while loop.time() - started < seconds:
+                    try:
+                        received = await asyncio.wait_for(socket.recv(), timeout=1)
+                    except asyncio.TimeoutError:
+                        continue
+                    frames.append({"t": round(loop.time() - started, 1), **summarize_frame(received)})
+
+        try:
+            asyncio.run(run())
+            close = None
+        except websockets.exceptions.ConnectionClosed as closed:
+            close = {"code": closed.code, "reason": closed.reason}
+        return {"frames": frames, "close": close}
 
     def viewer_id(self) -> str:
         users = self.x.request_json("GET", x_probe.BASE_URL + "/i/api/1.1/account/multi/list.json").get("users") or []
@@ -768,6 +839,44 @@ def encode_struct(fields: list[tuple[int, int, Any]]) -> bytes:
     return bytes(writer.out)
 
 
+def ffprobe_stream(path: str) -> dict[str, Any] | None:
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffprobe"):
+        return None
+    output = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    return json.loads(output or "{}")
+
+
+def video_size(path: str) -> tuple[int | None, int | None]:
+    stream = ((ffprobe_stream(path) or {}).get("streams") or [{}])[0]
+    return stream.get("width"), stream.get("height")
+
+
+def video_duration_millis(path: str) -> int | None:
+    duration = ((ffprobe_stream(path) or {}).get("format") or {}).get("duration")
+    return int(float(duration) * 1000) if duration else None
+
+
+MENTION = re.compile(r"(?<![A-Za-z0-9_@＠])[@＠][A-Za-z0-9_]{1,15}(?![A-Za-z0-9_@＠])")
+
+
+def mention_entities(message_text: str) -> list[list[tuple[int, int, Any]]]:
+    """`RichTextEntity {1 start, 2 end (exclusive), 3 RichTextContent {3 MentionRichTextContent {}}}` per @handle, in
+    UTF-16 code units (Kotlin/JS string indices). X's web client marks every @handle in the composer's text
+    (twitter-text's extractMentionsWithIndices), members or not; the mention carries no user id (observed 2026-12-18)."""
+    entities = []
+    for match in MENTION.finditer(message_text):
+        start = len(message_text[: match.start()].encode("utf-16-le")) // 2
+        end = start + len(match.group(0).encode("utf-16-le")) // 2
+        entities.append([(1, 8, start), (2, 8, end), (3, 12, [(3, 12, [])])])
+    return entities
+
+
 def thrift(data: bytes) -> dict[int, Any]:
     return ThriftReader(data).struct()
 
@@ -907,6 +1016,11 @@ def summarize_events(events: list[dict[int, Any]], keys_by_version: dict[str, by
                 if create.get(112):
                     row["contents_version"] = create[112]
                 contents = thrift(create[100] if plain else open_contents(key, event, create)).get(1, {})
+                if not isinstance(contents, dict):
+                    # Some old events' holders have no MessageEntryContents struct in field 1.
+                    row["entry"] = type(contents).__name__
+                    rows.append(row)
+                    continue
                 row["entry"] = sorted(contents)
                 message = contents.get(1)
                 if message and show_text:
@@ -1455,10 +1569,10 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--expect-participant", required=True, help="Screen name the conversation must be with.")
     send.add_argument("--reply-to", help="Sequence id of the message to reply to.")
     send_media = subparsers.add_parser(
-        "send-media", help="Upload one file (encrypted) and send it as a message. Only to a conversation agreed for testing."
+        "send-media", help="Upload files (encrypted) and send them as one message. Only to a conversation agreed for testing."
     )
     send_media.add_argument("conversation_id")
-    send_media.add_argument("path")
+    send_media.add_argument("paths", nargs="+", help="Up to 10 files, sent as one message.")
     send_media.add_argument("--text", help="Caption.")
     send_media.add_argument("--reply-to", help="Sequence id of the message to reply to.")
     send_media.add_argument("--expect-participant", required=True)
@@ -1493,6 +1607,11 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--seconds", type=int, default=45)
     listen.add_argument("--send-to", help="Conversation id to send one test message to while listening.")
     listen.add_argument("--expect-participant", help="Screen name the --send-to conversation must be with.")
+    typing = subparsers.add_parser("typing", help="Send one typing indication. Only to a conversation agreed for testing.")
+    typing.add_argument("conversation_id")
+    typing.add_argument("--recording", action="store_true", help="Recording a voice message instead of typing.")
+    typing.add_argument("--seconds", type=int, default=5, help="How long to listen after sending.")
+    typing.add_argument("--expect-participant", required=True)
     mark = subparsers.add_parser("mark-read", help="Mark a conversation read up to a sequence id.")
     mark.add_argument("conversation_id")
     mark.add_argument("sequence_id")
@@ -1553,7 +1672,7 @@ def main() -> None:
     elif args.command == "send-message":
         result = client.send_message(args.conversation_id, args.expect_participant, args.text, args.reply_to)
     elif args.command == "send-media":
-        result = client.send_media(args.conversation_id, args.expect_participant, args.path, args.text, args.reply_to)
+        result = client.send_media(args.conversation_id, args.expect_participant, args.paths, args.text, args.reply_to)
     elif args.command == "send-voice":
         result = client.send_voice(args.conversation_id, args.expect_participant, args.path, args.reply_to)
     elif args.command == "forward-message":
@@ -1569,6 +1688,8 @@ def main() -> None:
         if args.send_to and not args.expect_participant:
             raise SystemExit("--send-to needs --expect-participant")
         result = client.listen(args.seconds, args.send_to, args.expect_participant)
+    elif args.command == "typing":
+        result = client.typing(args.conversation_id, args.expect_participant, args.recording, args.seconds)
     elif args.command == "mark-read":
         result = client.mark_read(args.conversation_id, args.sequence_id)
     else:

@@ -21,6 +21,9 @@ public final class XChatLiveFeed: LiveConnecting {
     /// Every conversation's events, as X sends them.
     private(set) var connection: LiveConnection<[XChatEvent]>!
     private var chatListObservation: UUID?
+    /// The open socket, which also carries the viewer's typing indications.
+    private var socket: URLSessionWebSocketTask?
+    private var typingObservers: [UUID: (XChatTyping) -> Void] = [:]
 
     public init(client: XChatClient, accountId: String, chatList: ChatListViewModel, keychainStore: KeychainCredentialStore) {
         self.client = client
@@ -45,6 +48,23 @@ public final class XChatLiveFeed: LiveConnecting {
         connection.stop()
     }
 
+    /// Someone typing in any conversation, as X relays it; typing events have no sequence id, so they aren't
+    /// `XChatEvent`s.
+    func observeTyping(_ handler: @escaping (XChatTyping) -> Void) -> UUID {
+        let id = UUID()
+        typingObservers[id] = handler
+        return id
+    }
+
+    func removeTypingObserver(_ id: UUID) {
+        typingObservers[id] = nil
+    }
+
+    /// Sends a frame on the open socket; nothing when it is closed, as typing only matters while connected.
+    func send(_ frame: Data) async throws {
+        try await socket?.send(.data(frame))
+    }
+
     /// Runs one connection until it closes.
     private func follow(_ connection: LiveConnection<[XChatEvent]>) async throws {
         let token = try await client.socketToken()
@@ -55,8 +75,14 @@ public final class XChatLiveFeed: LiveConnecting {
         let socket = URLSession.shared.webSocketTask(with: request)
         socket.maximumMessageSize = 16 << 20
         socket.resume()
+        self.socket = socket
         try await withTaskCancellationHandler {
-            defer { socket.cancel(with: .goingAway, reason: nil) }
+            defer {
+                socket.cancel(with: .goingAway, reason: nil)
+                if self.socket === socket {
+                    self.socket = nil
+                }
+            }
             let heartbeat = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(30))
@@ -92,6 +118,9 @@ public final class XChatLiveFeed: LiveConnecting {
         if let instruction = message.structure(2), instruction.structure(1) != nil {
             // PullMessagesInstruction: X wants the client to fetch what it missed.
             connection.requestCatchUp()
+        }
+        for typing in structures.compactMap(XChatTyping.init) {
+            typingObservers.values.forEach { $0(typing) }
         }
         let events = structures.compactMap { try? XChatEvent($0) }
         guard !events.isEmpty else { return }
