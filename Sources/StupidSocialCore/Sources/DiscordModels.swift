@@ -470,6 +470,7 @@ public struct DiscordMessage: Codable, Hashable, Sendable {
     let member: Member?
     var flags: Int? = nil
     var messageSnapshots: [Snapshot]? = nil
+    var components: [DiscordComponent]? = nil
 
     /// The forwarded message, on a forward.
     var forwarded: Snapshot.Message? {
@@ -486,15 +487,47 @@ public struct DiscordMessage: Codable, Hashable, Sendable {
     }
 }
 
-/// `MESSAGE_UPDATE` carries only what changed (and, for embeds unfurling, may lack the content).
+/// `MESSAGE_UPDATE`: the whole message without its reactions (observed 2026-12-18, probe `follow --shape` while
+/// `edit` ran), though Discord documents it as possibly partial, such as embeds unfurling without the content.
 struct DiscordMessageUpdate: Decodable {
     let id: String
     let channelId: String
-    let content: String?
-    let editedTimestamp: String?
-    let attachments: [DiscordAttachment]?
-    let embeds: [DiscordEmbed]?
-    let mentions: [DiscordUser]?
+    var content: String? = nil
+    var editedTimestamp: String? = nil
+    var attachments: [DiscordAttachment]? = nil
+    var embeds: [DiscordEmbed]? = nil
+    var mentions: [DiscordUser]? = nil
+    var flags: Int? = nil
+    var components: [DiscordComponent]? = nil
+
+    init(_ message: DiscordMessage) {
+        id = message.id
+        channelId = message.channelId
+        content = message.content
+        editedTimestamp = message.editedTimestamp
+        attachments = message.attachments
+        embeds = message.embeds
+        mentions = message.mentions
+        flags = message.flags
+        components = message.components
+    }
+}
+
+/// A message component (https://discord.com/developers/docs/components/reference): action rows (1) of buttons (2)
+/// and select menus. Buttons with style 5 open `url`; the others send an interaction to the bot (`custom_id`).
+public struct DiscordComponent: Codable, Hashable, Sendable {
+    static let actionRow = 1
+    static let button = 2
+    static let linkStyle = 5
+
+    let type: Int
+    var style: Int? = nil
+    var label: String? = nil
+    var emoji: DiscordEmoji? = nil
+    var url: String? = nil
+    var customId: String? = nil
+    var disabled: Bool? = nil
+    var components: [DiscordComponent]? = nil
 }
 
 /// Discord's permission bits (https://discord.com/developers/docs/topics/permissions) and how a member's are

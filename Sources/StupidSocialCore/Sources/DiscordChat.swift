@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Discord message text as the chat shows it. Discord writes mentions, custom emoji and channel links as tokens
 /// (`<@id>`, `<:name:id>`, `<#id>`, `<@&id>`, `<t:unix:style>`); the chat writes user mentions as `@<user id>`
@@ -39,9 +40,42 @@ enum DiscordText {
         return (text, emojis)
     }
 
-    /// The composer's `@<user id>` mentions as Discord's tokens.
-    static func outgoing(_ text: String) -> String {
-        replace(mention, in: text) { "<@\($0[1])>" }
+    /// The composer's `@<user id>` mentions as Discord's tokens, and the names `editable` wrote for other tokens
+    /// back as those tokens.
+    static func outgoing(_ text: String, tokens: [String: String] = [:]) -> String {
+        var result = replace(mention, in: text) { "<@\($0[1])>" }
+        // Longest first, so `#general-chat` isn't read as `#general`.
+        for (name, token) in tokens.sorted(by: { $0.key.count > $1.key.count }) {
+            guard let pattern = try? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: name) + "(?![\\w-])") else { continue }
+            result = replace(pattern, in: result) { _ in token }
+        }
+        return result
+    }
+
+    /// A message's text to edit in the composer, which shows neither images nor Discord's tokens: mentions as the
+    /// composer writes them (`@<user id>`), custom emoji as `:name:`, channels and roles by name. `tokens` maps
+    /// what stands for a token back to it, for `outgoing`. Timestamps and channels or roles without a known name
+    /// stay as tokens, so an edit keeps them.
+    static func editable(_ content: String, context: Context) -> (text: String, tokens: [String: String]) {
+        var tokens: [String: String] = [:]
+        var text = replace(emojiToken, in: content) { groups in
+            let name = ":\(groups[2]):"
+            guard tokens[name] == nil || tokens[name] == groups[0] else { return groups[0] }
+            tokens[name] = groups[0]
+            return name
+        }
+        text = replace(userToken, in: text) { "@\($0[1])" }
+        text = replace(channelToken, in: text) { groups in
+            guard let name = context.channelNames[groups[1]].map({ "#\($0)" }), tokens[name] == nil || tokens[name] == groups[0] else { return groups[0] }
+            tokens[name] = groups[0]
+            return name
+        }
+        text = replace(roleToken, in: text) { groups in
+            guard let name = context.roleNames[groups[1]].map({ "@\($0)" }), tokens[name] == nil || tokens[name] == groups[0] else { return groups[0] }
+            tokens[name] = groups[0]
+            return name
+        }
+        return (text, tokens)
     }
 
     private static func format(_ date: Date, style: String) -> String {
@@ -136,11 +170,14 @@ public final class DiscordChatList: ChatListProvider {
     private var pages: [String: (lastMessageId: String, messages: [DiscordMessage])] = [:]
     /// Forum id → the posts listed for it, as of the forum's last post id.
     private var forumPosts: [String: (lastPostId: String?, postIds: [String])] = [:]
+    /// Where chats keep their messages, for the live changes of chats that aren't open.
+    private let store: () -> ChatStore
 
-    public init(gateway: DiscordGateway, accountId: String, chatList: ChatListViewModel?) {
+    public init(gateway: DiscordGateway, accountId: String, chatList: ChatListViewModel?, store: @escaping () -> ChatStore = { ChatKit.store }) {
         self.gateway = gateway
         self.accountId = accountId
         self.chatList = chatList
+        self.store = store
         observation = gateway.observe { [weak self] update in
             switch update {
             case let .event(event): self?.handle(event)
@@ -284,10 +321,47 @@ extension DiscordChatList {
             page.insert(message, at: 0)
             pages[message.channelId] = (message.id, Array(page.prefix(50)))
             publish(channel.id)
+        case let .messageUpdate(update):
+            updateStored(channelId: update.channelId, messageId: update.id) { DiscordChatAdapter.applying(update, to: $0) }
+            guard let page = pages[update.channelId], let index = page.messages.firstIndex(where: { $0.id == update.id }) else { return }
+            var messages = page.messages
+            messages[index] = DiscordChatAdapter.applying(update, to: messages[index])
+            pages[update.channelId] = (page.lastMessageId, messages)
+            if index == 0 { publish(update.channelId) }
+        case let .messageDelete(channelId, messageIds):
+            if !gateway.isFollowed(channelId: channelId) {
+                try? store().delete(ids: messageIds, chatKey: chatKey(channelId))
+            }
+            guard let page = pages[channelId], page.messages.contains(where: { messageIds.contains($0.id) }) else { return }
+            let wasLatest = page.messages.first.map { messageIds.contains($0.id) } ?? false
+            pages[channelId] = (page.lastMessageId, page.messages.filter { !messageIds.contains($0.id) })
+            if wasLatest { publish(channelId) }
+        case let .reaction(channelId, messageId, userId, emoji, added):
+            updateStored(channelId: channelId, messageId: messageId) { DiscordChatAdapter.applyingReaction(emoji, added: added, byYou: userId == gateway.me?.id, to: $0) }
+        case let .reactionsRemoved(channelId, messageId, emoji):
+            updateStored(channelId: channelId, messageId: messageId) { DiscordChatAdapter.removingReactions(emoji, from: $0) }
         case let .ack(channelId, _):
             publish(channelId)
         default:
             break
+        }
+    }
+
+    private func chatKey(_ channelId: String) -> String {
+        "\(accountId)|discord:\(channelId)"
+    }
+
+    /// Applies a live change to a stored message of a chat that isn't open, which writes its own; the chat then
+    /// opens on it without fetching. A message that isn't stored is left to the page that brings it.
+    private func updateStored(channelId: String, messageId: String, _ change: (DiscordMessage) -> DiscordMessage?) {
+        guard !gateway.isFollowed(channelId: channelId) else { return }
+        do {
+            try store().update(id: messageId, chatKey: chatKey(channelId)) { record in
+                guard let message = try? JSONDecoder.discord.decode(DiscordMessage.self, from: record.data), let changed = change(message) else { return nil }
+                return try DiscordChatAdapter.record(changed)
+            }
+        } catch {
+            Logger(subsystem: "tech.stupid.StupidSocial", category: "DiscordChatList").error("Discord live change not stored: \(String(describing: type(of: error)), privacy: .public)")
         }
     }
 

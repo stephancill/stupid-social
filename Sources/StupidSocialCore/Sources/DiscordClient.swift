@@ -67,15 +67,17 @@ public final class DiscordClient: @unchecked Sendable {
         return try await request("GET", "/channels/\(channelId)/messages", query: query)
     }
 
-    /// A message with text, an uploaded file (`upload(channelId:attachment:)`) and stickers, as the web client
+    /// A message with text, uploaded files (`upload(channelId:files:)`, up to 10) and stickers, as the web client
     /// sends them.
-    func send(channelId: String, content: String, replyTo: String?, nonce: String, upload: DiscordUploaded? = nil, stickerIds: [String] = []) async throws -> DiscordMessage {
+    func send(channelId: String, content: String, replyTo: String?, nonce: String, uploads: [DiscordUploaded] = [], stickerIds: [String] = []) async throws -> DiscordMessage {
         var body: [String: Any] = ["content": content, "nonce": nonce, "tts": false, "flags": 0]
         if let replyTo {
             body["message_reference"] = ["channel_id": channelId, "message_id": replyTo]
         }
-        if let upload {
-            body["attachments"] = [["id": "0", "filename": upload.filename, "uploaded_filename": upload.uploadedFilename]]
+        if !uploads.isEmpty {
+            body["attachments"] = uploads.enumerated().map { index, upload in
+                ["id": String(index), "filename": upload.filename, "uploaded_filename": upload.uploadedFilename]
+            }
         }
         if !stickerIds.isEmpty {
             body["sticker_ids"] = stickerIds
@@ -114,18 +116,32 @@ public final class DiscordClient: @unchecked Sendable {
     /// Uploads a file as the web client does: Discord names a storage URL for it (`POST /channels/{id}/attachments`),
     /// the bytes go there with a `PUT`, and the message then names the uploaded file.
     func upload(channelId: String, data: Data, mimeType: String, filename: String) async throws -> DiscordUploaded {
+        try await upload(channelId: channelId, files: [(data, mimeType, filename)])[0]
+    }
+
+    /// Several files for one message, in order: one storage URL each from one reservation (probe `upload` with
+    /// several `--file`s, observed 2026-12-18; the slots answer with integer ids), uploaded one after another.
+    func upload(channelId: String, files: [(data: Data, mimeType: String, filename: String)]) async throws -> [DiscordUploaded] {
         let slots: DiscordUploadSlots = try await request("POST", "/channels/\(channelId)/attachments", body: [
-            "files": [["filename": filename, "file_size": data.count, "id": "0", "is_clip": false]],
+            "files": files.enumerated().map { index, file in
+                ["filename": file.filename, "file_size": file.data.count, "id": String(index), "is_clip": false] as [String: Any]
+            },
         ])
-        guard let slot = slots.attachments.first, let url = URL(string: slot.uploadUrl) else { throw SourceError.invalidResponse }
-        var put = URLRequest(url: url)
-        put.httpMethod = "PUT"
-        put.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-        put.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        let (_, response) = try await session.upload(for: put, from: data)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200 ..< 300).contains(status) else { throw DiscordError.http(status: status, message: "The upload failed.") }
-        return DiscordUploaded(filename: filename, uploadedFilename: slot.uploadFilename)
+        guard slots.attachments.count == files.count else { throw SourceError.invalidResponse }
+        var uploaded: [DiscordUploaded] = []
+        for (index, file) in files.enumerated() {
+            let slot = slots.attachments.first { $0.id == index } ?? slots.attachments[index]
+            guard let url = URL(string: slot.uploadUrl) else { throw SourceError.invalidResponse }
+            var put = URLRequest(url: url)
+            put.httpMethod = "PUT"
+            put.setValue(file.mimeType, forHTTPHeaderField: "Content-Type")
+            put.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            let (_, response) = try await session.upload(for: put, from: file.data)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200 ..< 300).contains(status) else { throw DiscordError.http(status: status, message: "The upload failed.") }
+            uploaded.append(DiscordUploaded(filename: file.filename, uploadedFilename: slot.uploadFilename))
+        }
+        return uploaded
     }
 
     func stickerPacks() async throws -> [DiscordStickerPack] {
@@ -277,8 +293,11 @@ public final class DiscordGateway: LiveConnecting {
     enum Event {
         case message(DiscordMessage)
         case messageUpdate(DiscordMessageUpdate)
-        case messageDelete(channelId: String, messageId: String)
+        /// One message deleted (`MESSAGE_DELETE`) or several (`MESSAGE_DELETE_BULK`).
+        case messageDelete(channelId: String, messageIds: [String])
         case reaction(channelId: String, messageId: String, userId: String, emoji: DiscordEmoji, added: Bool)
+        /// A moderator removed every reaction (`emoji` nil) or every one of an emoji.
+        case reactionsRemoved(channelId: String, messageId: String, emoji: DiscordEmoji?)
         case typing(channelId: String, userId: String, name: String?)
         /// The user read up to the message, here or on another device.
         case ack(channelId: String, messageId: String)
@@ -304,6 +323,9 @@ public final class DiscordGateway: LiveConnecting {
     /// By guild id; DMs' under "".
     private(set) var guildSettings: [String: DiscordGuildSettings] = [:]
     private(set) var isReady = false
+    /// Channels an open chat follows, by how many: their chats store their own live events; the Chats list stores
+    /// the rest's (`DiscordChatList`).
+    private var followedChannels: [String: Int] = [:]
 
     public init(client: DiscordClient) {
         self.client = client
@@ -355,6 +377,18 @@ public final class DiscordGateway: LiveConnecting {
 
     func removeObserver(_ id: UUID) {
         connection.removeObserver(id)
+    }
+
+    func startFollowing(channelId: String) {
+        followedChannels[channelId, default: 0] += 1
+    }
+
+    func stopFollowing(channelId: String) {
+        followedChannels[channelId] = (followedChannels[channelId] ?? 1) > 1 ? followedChannels[channelId]! - 1 : nil
+    }
+
+    func isFollowed(channelId: String) -> Bool {
+        followedChannels[channelId] != nil
     }
 
     // MARK: State
@@ -567,6 +601,17 @@ public final class DiscordGateway: LiveConnecting {
         let channelId: String
     }
 
+    private struct BulkDeleteEvent: Decodable {
+        let ids: [String]
+        let channelId: String
+    }
+
+    private struct ReactionsRemovedEvent: Decodable {
+        let channelId: String
+        let messageId: String
+        let emoji: DiscordEmoji?
+    }
+
     private struct TypingEvent: Decodable {
         struct Member: Decodable {
             let nick: String?
@@ -648,10 +693,16 @@ public final class DiscordGateway: LiveConnecting {
             deliver(.messageUpdate(update))
         case "MESSAGE_DELETE":
             guard let event = try? decoder.decode(Payload<DeleteEvent>.self, from: data).d else { return }
-            deliver(.messageDelete(channelId: event.channelId, messageId: event.id))
+            deliver(.messageDelete(channelId: event.channelId, messageIds: [event.id]))
+        case "MESSAGE_DELETE_BULK":
+            guard let event = try? decoder.decode(Payload<BulkDeleteEvent>.self, from: data).d else { return }
+            deliver(.messageDelete(channelId: event.channelId, messageIds: event.ids))
         case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE":
             guard let event = try? decoder.decode(Payload<ReactionEvent>.self, from: data).d else { return }
             deliver(.reaction(channelId: event.channelId, messageId: event.messageId, userId: event.userId, emoji: event.emoji, added: name == "MESSAGE_REACTION_ADD"))
+        case "MESSAGE_REACTION_REMOVE_ALL", "MESSAGE_REACTION_REMOVE_EMOJI":
+            guard let event = try? decoder.decode(Payload<ReactionsRemovedEvent>.self, from: data).d else { return }
+            deliver(.reactionsRemoved(channelId: event.channelId, messageId: event.messageId, emoji: name == "MESSAGE_REACTION_REMOVE_ALL" ? nil : event.emoji))
         case "TYPING_START":
             guard let event = try? decoder.decode(Payload<TypingEvent>.self, from: data).d, event.userId != me?.id else { return }
             deliver(.typing(channelId: event.channelId, userId: event.userId, name: event.member?.nick ?? event.member?.user?.name))

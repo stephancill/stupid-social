@@ -6,7 +6,7 @@ import Foundation
 /// doesn't send. Files go through Discord's upload slots; stickers are the standard packs and the guild's own (any
 /// guild's with Nitro).
 @MainActor
-public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyAccess, ChatEditing, ChatDeleting, ChatReactionSending, ChatLiveUpdating, ChatReferenceResolving, ChatTyping, ChatMentioning, ChatCustomEmojis, ChatStickerSending, ChatForwarding, ChatVoiceSending, ChatAudioPreviewing, ChatMessageLinking, ChatMuting {
+public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyAccess, ChatEditing, ChatDeleting, ChatReactionSending, ChatLiveUpdating, ChatReferenceResolving, ChatTyping, ChatMentioning, ChatCustomEmojis, ChatStickerSending, ChatForwarding, ChatVoiceSending, ChatAudioPreviewing, ChatMessageLinking, ChatMuting, ChatAlbumSending, ChatVideoSending {
     public let network = ChatNetwork.discord
     public let canReply = true
     /// Read again once connected: a guild channel may not allow files.
@@ -43,6 +43,8 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
     /// Reactors fetched per "<message id>|<emoji key>".
     private var reactorCache: [String: [DiscordUser]] = [:]
     private var reactorRequests: Set<String> = []
+    /// Per message being edited, what its editable text wrote for Discord's tokens.
+    private var editTokens: [String: [String: String]] = [:]
     private let pageSize = 50
 
     public init(gateway: DiscordGateway, channelId: String, title: String) {
@@ -180,8 +182,8 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
     }
 
     public func send(_ message: ChatOutgoing) async throws -> String? {
-        let upload = if let attachment = message.attachment { try await client.upload(channelId: channelId, data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename) } else { DiscordUploaded?.none }
-        let sent = try await client.send(channelId: channelId, content: DiscordText.outgoing(message.markdownText()), replyTo: message.replyToId, nonce: DiscordSnowflake.now(), upload: upload)
+        let uploads = message.attachments.isEmpty ? [] : try await client.upload(channelId: channelId, files: message.attachments.map { ($0.data, $0.mimeType, $0.filename) })
+        let sent = try await client.send(channelId: channelId, content: DiscordText.outgoing(message.markdownText()), replyTo: message.replyToId, nonce: DiscordSnowflake.now(), uploads: uploads)
         accept(sent)
         return sent.id
     }
@@ -243,8 +245,10 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
         }
     }
 
+    /// The stored copy first: `loaded` is as of the last render, so events arriving between renders would each
+    /// apply to the same old copy and undo one another.
     private func stored(_ id: String) -> DiscordMessage? {
-        loaded[id] ?? (try? history?.record(id: id)).flatMap(\.self).flatMap { try? JSONDecoder.discord.decode(DiscordMessage.self, from: $0.data) }
+        (try? history?.record(id: id)).flatMap(\.self).flatMap { try? JSONDecoder.discord.decode(DiscordMessage.self, from: $0.data) } ?? loaded[id]
     }
 
     // MARK: Stickers
@@ -318,6 +322,7 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
 
     public func startFollowing() async {
         guard observation == nil else { return }
+        gateway.startFollowing(channelId: channelId)
         observation = gateway.observe { [weak self] update in
             switch update {
             case let .event(event): self?.handle(event)
@@ -330,7 +335,10 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
     }
 
     public func stopFollowing() {
-        observation.map(gateway.removeObserver)
+        if let observation {
+            gateway.removeObserver(observation)
+            gateway.stopFollowing(channelId: channelId)
+        }
         observation = nil
         typingExpiry?.cancel()
     }
@@ -341,20 +349,20 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
             typing[message.author.id] = nil
             write(message)
         case let .messageUpdate(update) where update.channelId == channelId:
-            // Partial: applied to the stored copy.
-            guard var message = stored(update.id) else { return }
-            if let content = update.content { message.content = content }
-            if let edited = update.editedTimestamp { message.editedTimestamp = edited }
-            if let attachments = update.attachments { message.attachments = attachments }
-            if let embeds = update.embeds { message.embeds = embeds }
-            if let mentions = update.mentions { message.mentions = mentions }
-            write(message)
-        case let .messageDelete(channelId, messageId) where channelId == self.channelId:
-            try? history?.delete(ids: [messageId])
+            guard let message = stored(update.id) else { return }
+            write(Self.applying(update, to: message))
+        case let .messageDelete(channelId, messageIds) where channelId == self.channelId:
+            try? history?.delete(ids: messageIds)
         case let .reaction(channelId, messageId, userId, emoji, added) where channelId == self.channelId:
-            guard userId != meId else { return }
             reactorCache[reactorKey(messageId, emoji.key ?? "")] = nil
-            adjustReaction(emoji, on: messageId, by: added ? 1 : -1, mine: false)
+            // The user's own arrive too: from another device, and as the echo of a toggle here, already applied.
+            guard let message = stored(messageId), let changed = Self.applyingReaction(emoji, added: added, byYou: userId == meId, to: message) else { return }
+            register(emoji)
+            write(changed)
+        case let .reactionsRemoved(channelId, messageId, emoji) where channelId == self.channelId:
+            reactorCache = reactorCache.filter { !$0.key.hasPrefix("\(messageId)|") }
+            guard let message = stored(messageId) else { return }
+            write(Self.removingReactions(emoji, from: message))
         case let .typing(channelId, userId, name) where channelId == self.channelId:
             typing[userId] = (name ?? nicknames[userId] ?? users[userId]?.name ?? "Someone", Date().addingTimeInterval(10))
             scheduleTypingExpiry()
@@ -391,14 +399,23 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
 
     // MARK: Editing and deleting
 
+    /// The text as `DiscordText.editable` writes it; `edit` turns its names back into Discord's tokens. A forward
+    /// or voice message has no text of its own to edit.
     public func editableText(of message: ChatMessage) -> String? {
-        guard let original = loaded[message.id], original.author.id == meId, original.isUserMessage else { return nil }
-        return DiscordText.display(original.content, context: textContext).text
+        guard let original = loaded[message.id], original.author.id == meId, original.isUserMessage, original.forwarded == nil,
+              (original.flags ?? 0) & DiscordMessage.voiceMessageFlag == 0
+        else { return nil }
+        let (text, tokens) = DiscordText.editable(original.content, context: textContext)
+        editTokens[message.id] = tokens
+        return text
     }
 
     public func edit(_ messageId: String, text: String) async throws {
-        let edited = try await client.edit(channelId: channelId, messageId: messageId, content: DiscordText.outgoing(text))
-        try history?.write([Self.record(edited)])
+        let content = DiscordText.outgoing(text, tokens: editTokens[messageId] ?? [:])
+        let edited = try await client.edit(channelId: channelId, messageId: messageId, content: content)
+        editTokens[messageId] = nil
+        // Discord's answer leaves out the message's reactions.
+        write(Self.applying(DiscordMessageUpdate(edited), to: stored(messageId) ?? edited))
     }
 
     public func canDelete(_ message: ChatMessage) -> Bool {
@@ -617,9 +634,30 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
             replyToId: message.type == 19 ? message.messageReference?.messageId : nil,
             isOwn: isOwn,
             isEdited: message.editedTimestamp != nil,
+            buttons: Self.buttons(message.components),
             // The snapshot doesn't say who wrote the original.
             forwardedFrom: forwarded == nil ? nil : ChatForwardOrigin(name: nil),
         )
+    }
+
+    /// A bot's action rows of buttons: link buttons open their URL; the others ask the bot to act through an
+    /// interaction, which the app doesn't send, so they show dimmed. Select menus and Components V2 layouts are
+    /// left out.
+    static func buttons(_ components: [DiscordComponent]?) -> [[ChatMessageButton]] {
+        (components ?? []).filter { $0.type == DiscordComponent.actionRow }.enumerated().compactMap { row, actionRow in
+            let buttons = (actionRow.components ?? []).enumerated().compactMap { column, component -> ChatMessageButton? in
+                guard component.type == DiscordComponent.button else { return nil }
+                let title = [component.emoji.flatMap { $0.id == nil ? $0.name : nil }, component.label].compactMap(\.self).joined(separator: " ")
+                guard !title.isEmpty || component.emoji != nil else { return nil }
+                let link = component.style == DiscordComponent.linkStyle && component.disabled != true ? component.url.flatMap(URL.init(string:)) : nil
+                return ChatMessageButton(
+                    id: component.customId ?? "\(row).\(column)",
+                    title: title.isEmpty ? ":\(component.emoji?.name ?? "emoji"):" : title,
+                    action: link.map { .link($0) } ?? .unsupported,
+                )
+            }
+            return buttons.isEmpty ? nil : buttons
+        }
     }
 
     static func embeds(attachments: [DiscordAttachment], stickers: [DiscordStickerItem]?, embeds messageEmbeds: [DiscordEmbed], flags: Int?, hasText: Bool) -> [ChatEmbed] {
@@ -720,6 +758,56 @@ public final class DiscordChatAdapter: ChatAdapter, ChatWindowing, ChatReadOnlyA
             return [.image(url: image.0, aspectRatio: image.1, alt: nil, link: nil, opensViewer: true)]
         }
         return []
+    }
+}
+
+// MARK: Live changes to stored messages
+
+extension DiscordChatAdapter {
+    /// What `MESSAGE_UPDATE` (or an edit's answer) changes; reactions stay as stored.
+    nonisolated static func applying(_ update: DiscordMessageUpdate, to stored: DiscordMessage) -> DiscordMessage {
+        var message = stored
+        if let content = update.content { message.content = content }
+        if let edited = update.editedTimestamp { message.editedTimestamp = edited }
+        if let attachments = update.attachments { message.attachments = attachments }
+        if let embeds = update.embeds { message.embeds = embeds }
+        if let mentions = update.mentions { message.mentions = mentions }
+        if let flags = update.flags { message.flags = flags }
+        if let components = update.components { message.components = components }
+        return message
+    }
+
+    /// One reaction added or removed; `nil` when the message shows it already, as the user's own toggles do
+    /// before Discord's event about them arrives. Someone else's change can't be told from an earlier one, so it
+    /// always counts.
+    nonisolated static func applyingReaction(_ emoji: DiscordEmoji, added: Bool, byYou: Bool, to stored: DiscordMessage) -> DiscordMessage? {
+        guard let key = emoji.key else { return nil }
+        var message = stored
+        var reactions = message.reactions ?? []
+        let index = reactions.firstIndex { $0.emoji.key == key }
+        if byYou, (index.map { reactions[$0].me } ?? false) == added { return nil }
+        if let index {
+            reactions[index].count += added ? 1 : -1
+            if byYou { reactions[index].me = added }
+            if reactions[index].count <= 0 { reactions.remove(at: index) }
+        } else if added {
+            reactions.append(DiscordReaction(emoji: emoji, count: 1, me: byYou))
+        } else {
+            return nil
+        }
+        message.reactions = reactions
+        return message
+    }
+
+    /// Every reaction, or every one of an emoji, as a moderator removed them.
+    nonisolated static func removingReactions(_ emoji: DiscordEmoji?, from stored: DiscordMessage) -> DiscordMessage {
+        var message = stored
+        if let key = emoji?.key {
+            message.reactions = message.reactions?.filter { $0.emoji.key != key }
+        } else {
+            message.reactions = nil
+        }
+        return message
     }
 }
 
