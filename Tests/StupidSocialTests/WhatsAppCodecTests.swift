@@ -219,6 +219,69 @@ final class WhatsAppCodecTests: XCTestCase {
         XCTAssertEqual(P.Message.deviceSent(inner, destinationJID: "123456789012345@lid").serialized().hex, Vectors.messageDeviceSent)
     }
 
+    func testEditsDeletionsAndForwardsMatchProbe() throws {
+        let editKey = P.MessageKey(remoteJID: "123@lid", fromMe: true, id: "3EB0CCCC")
+        let edit = P.Message.edit(of: editKey, content: .text("edited text"), timestampMS: 1_700_000_000_999)
+        XCTAssertEqual(edit.serialized().hex, Vectors.messageEdit)
+        XCTAssertEqual(WhatsAppClient.editAttribute(edit), "1")
+        XCTAssertEqual(WhatsAppClient.messageType(edit).type, "text")
+
+        let revoke = P.Message.revoke(of: P.MessageKey(remoteJID: "123456789012345@lid", fromMe: true, id: "3EB0DDDD"))
+        XCTAssertEqual(revoke.serialized().hex, Vectors.messageRevokeOwn)
+        XCTAssertEqual(WhatsAppClient.editAttribute(revoke), "7")
+        XCTAssertEqual(WhatsAppClient.editAttribute(.revoke(of: P.MessageKey(remoteJID: "1@g.us", fromMe: false, id: "A", participant: "2@lid"))), "8")
+
+        let key = P.MessageKey(remoteJID: "123456789012345@lid", fromMe: true, id: "3EB0BBBB")
+        XCTAssertEqual(WhatsAppClient.editAttribute(.reaction(to: key, text: "", senderTimestampMS: 5)), "7")
+        XCTAssertNil(WhatsAppClient.editAttribute(.reaction(to: key, text: "👍", senderTimestampMS: 5)))
+        XCTAssertNil(WhatsAppClient.editAttribute(.text("plain")))
+
+        let forwarded = P.Message.text("passed on", contextInfo: P.ContextInfo(forwardingScore: 3, isForwarded: true))
+        XCTAssertEqual(forwarded.serialized().hex, Vectors.messageForwarded)
+        let context = try XCTUnwrap(P.Message(data: Data(hex: Vectors.messageForwarded)).extendedText?.contextInfo)
+        XCTAssertTrue(context.isForwarded)
+        XCTAssertEqual(context.forwardingScore, 3)
+
+        XCTAssertEqual(WhatsAppClient.mentionedUsers(in: "hi @123456789012345 and @15551234567, not @12 or a@b"), ["123456789012345", "15551234567"])
+    }
+
+    func testHistoryReceiptsAndRevokedStubsDecode() throws {
+        let read = try P.WebMessageInfo(data: Data(hex: Vectors.webMessageGroupReceipt))
+        XCTAssertEqual(read.status, 3)
+        XCTAssertEqual(read.userReceipts.first?.userJID, "111@lid")
+        XCTAssertEqual(read.userReceipts.first?.readTimestamp, 1_700_000_100)
+        XCTAssertFalse(read.isRevoked)
+        let revoked = try P.WebMessageInfo(data: Data(hex: Vectors.webMessageRevoked))
+        XCTAssertNil(revoked.message)
+        XCTAssertTrue(revoked.isRevoked)
+    }
+
+    /// A copy delivered again (history on demand) doesn't undo an edit or a deletion seen live.
+    func testStoreKeepsEditsAndDeletionsOverOlderCopies() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = WhatsAppStore(accountId: "test", root: root)
+        let chat = "123@lid"
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = WhatsAppMessage(id: "A", sender: chat, isFromMe: false, timestamp: time, text: "first", label: nil)
+        let other = WhatsAppMessage(id: "B", sender: chat, isFromMe: false, timestamp: time.addingTimeInterval(1), text: "second", label: nil)
+        store.upsert([original, other], in: chat)
+        _ = store.modifyMessage("A", in: chat) {
+            $0.text = "first, edited"
+            $0.editedAt = time.addingTimeInterval(60)
+        }
+        _ = store.modifyMessage("B", in: chat) {
+            $0.isDeleted = true
+            $0.text = nil
+        }
+        store.upsert([original, other], in: chat)
+        let messages = store.messages(in: chat)
+        XCTAssertEqual(messages.first { $0.id == "A" }?.text, "first, edited")
+        XCTAssertNotNil(messages.first { $0.id == "A" }?.editedAt)
+        XCTAssertEqual(messages.first { $0.id == "B" }?.isDeleted, true)
+        XCTAssertNil(messages.first { $0.id == "B" }?.text)
+    }
+
     func testTextMessagesDecode() throws {
         let reply = try P.Message(data: Data(hex: Vectors.messageReply))
         XCTAssertNil(reply.conversation)
@@ -546,6 +609,10 @@ private enum Vectors {
     static let messageInteractive = "ea02df010a090a0757656c636f6d65120b0a09426f647920746578741a080a06466f6f74657232ba010a430a076374615f75726c12387b22646973706c61795f74657874223a20224f70656e222c202275726c223a202268747470733a2f2f6578616d706c652e636f6d2f6f227d0a400a086374615f636f707912347b22646973706c61795f74657874223a2022436f707920636f6465222c2022636f70795f636f6465223a2022414243313233227d0a310a0b717569636b5f7265706c7912227b22646973706c61795f74657874223a2022596573222c20226964223a202279227d"
     static let messageEdit = "d203330a31622f0a150a07313233406c696410011a083345423043434343100e720d0a0b656469746564207465787478e7d795ffbc31"
     static let messageRevoke = "62170a130a07313233406c69641a0833454230444444441000"
+    static let messageRevokeOwn = "62250a210a13313233343536373839303132333435406c696410011a0833454230444444441000"
+    static let messageForwarded = "32140a09706173736564206f6e8a0106a80103b00101"
+    static let webMessageGroupReceipt = "0a250a1731323033363330303030303030303030303140672e757310011a0833454230454545451880e2cfaa062003c2020f0a07313131406c696418e4e2cfaa06"
+    static let webMessageRevoked = "0a150a07313233406c696410001a0833454230464646461880e2cfaa06c00101"
     static let messageHistoryNotification = "628b0110053286010a2004040404040404040404040404040404040404040404040404040404040404041080201a200505050505050505050505050505050505050505050505050505050505050505222006060606060606060606060606060606060606060606060606060606060606062a072f762f686973743003380242044f52494748285a06696e6c696e65"
     static let messageKeyShare = "626b10063a670a380a050a03000001122f0a2007070707070707070707070707070707070707070707070707070707070707071204080510021880d095ffbc310a2b0a050a0300000212220a200808080808080808080808080808080808080808080808080808080808080808"
     static let keyShareFingerprint = "08051002"

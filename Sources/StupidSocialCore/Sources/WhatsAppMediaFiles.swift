@@ -142,7 +142,7 @@ public final class WhatsAppMediaURLProtocol: URLProtocol, @unchecked Sendable {
 /// A file to send, with what its media message records: kind, pixel size, length, a small JPEG preview, and a
 /// voice message's waveform.
 public struct WhatsAppOutgoingMedia: Sendable {
-    let data: Data
+    var data: Data
     let kind: WhatsAppMedia.Kind
     let mimetype: String
     let fileName: String?
@@ -154,7 +154,7 @@ public struct WhatsAppOutgoingMedia: Sendable {
     var waveform: Data?
 
     /// Images as photos (GIFs and SVGs as files), videos as videos, anything else as a document.
-    public static func make(data: Data, mimeType: String, filename: String, isImage: Bool) async -> WhatsAppOutgoingMedia {
+    public static func make(data: Data, mimeType: String, filename: String, isImage: Bool) async throws -> WhatsAppOutgoingMedia {
         if isImage, mimeType != "image/gif", mimeType != "image/svg+xml" {
             var media = WhatsAppOutgoingMedia(data: data, kind: .image, mimetype: mimeType == "image/png" ? mimeType : "image/jpeg", fileName: nil)
             if let source = CGImageSourceCreateWithData(data as CFData, nil) {
@@ -174,6 +174,7 @@ public struct WhatsAppOutgoingMedia: Sendable {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(filename)")
             defer { try? FileManager.default.removeItem(at: file) }
             if (try? data.write(to: file)) != nil {
+                media.data = try await mp4(from: file)
                 let asset = AVURLAsset(url: file)
                 if let duration = try? await asset.load(.duration) {
                     media.seconds = UInt32(max(duration.seconds.rounded(), 0))
@@ -193,6 +194,21 @@ public struct WhatsAppOutgoingMedia: Sendable {
             return media
         }
         return WhatsAppOutgoingMedia(data: data, kind: .document, mimetype: mimeType, fileName: filename)
+    }
+
+    /// Videos go as H.264 MPEG-4 at up to 720p, as WhatsApp's apps send them: a QuickTime or HEVC video from
+    /// Photos wouldn't play everywhere.
+    private static func mp4(from file: URL) async throws -> Data {
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        guard let session = AVAssetExportSession(asset: AVURLAsset(url: file), presetName: AVAssetExportPreset1280x720) else { throw WhatsAppError.videoConversion }
+        session.shouldOptimizeForNetworkUse = true
+        do {
+            try await session.export(to: output, as: .mp4)
+            return try Data(contentsOf: output)
+        } catch {
+            throw WhatsAppError.videoConversion
+        }
     }
 
     /// A voice message as WhatsApp's apps send it: Ogg Opus, its length and 64 levels (0–100).

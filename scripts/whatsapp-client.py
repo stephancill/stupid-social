@@ -2060,6 +2060,21 @@ async def issue_privacy_token(account: Account, lid: JID) -> None:
     print(f"issued our privacy token to {lid.user}@lid", flush=True)
 
 
+def edit_attribute(message: Any) -> str | None:
+    """The message node's `edit` attribute (whatsmeow getEditAttribute): 1 edit, 7 sender revoke (also taking a
+    reaction back), 8 admin revoke."""
+    if message.HasField("editedMessage"):
+        return edit_attribute(message.editedMessage.message)
+    if message.HasField("protocolMessage") and message.protocolMessage.HasField("key"):
+        if message.protocolMessage.type == waE2E.ProtocolMessage.REVOKE:
+            return "7" if message.protocolMessage.key.fromMe else "8"
+        if message.protocolMessage.type == waE2E.ProtocolMessage.MESSAGE_EDIT and message.protocolMessage.HasField("editedMessage"):
+            return "1"
+    if message.HasField("reactionMessage") and not message.reactionMessage.text:
+        return "7"
+    return None
+
+
 async def send_dm(account: Account, to: JID, message: Any) -> str:
     """One-to-one send in LID addressing: the recipient's devices get the message, our other devices a DeviceSentMessage."""
     session = account.session
@@ -2084,6 +2099,7 @@ async def send_dm(account: Account, to: JID, message: Any) -> str:
         for device, bundle in (await fetch_bundles(account, missing)).items():
             account.store.build_session(device.signal_address(), bundle)
     participants, include_identity = [], False
+    edit = edit_attribute(message)
     for device in devices:
         if not account.store.has_session(device.signal_address()):
             log(f"no session for {device}, skipping")
@@ -2091,7 +2107,10 @@ async def send_dm(account: Account, to: JID, message: Any) -> str:
         payload = device_sent if device.user == own_lid.user else plaintext
         kind, ciphertext = account.store.encrypt(device.signal_address(), pad_message(payload))
         include_identity |= kind == "pkmsg"
-        participants.append(Node("to", {"jid": device}, [Node("enc", {"v": "2", "type": kind}, ciphertext)]))
+        enc_attrs = {"v": "2", "type": kind}
+        if edit or message.HasField("reactionMessage"):
+            enc_attrs["decrypt-fail"] = "hide"
+        participants.append(Node("to", {"jid": device}, [Node("enc", enc_attrs, ciphertext)]))
     identifier = message_id(session.jid)
     content = [Node("participants", {}, participants)]
     if include_identity:
@@ -2099,9 +2118,11 @@ async def send_dm(account: Account, to: JID, message: Any) -> str:
     token = token_node(session, to)
     if token:
         content.append(token)
-    attrs = {"id": identifier, "type": "text", "to": to}
+    attrs = {"id": identifier, "type": "reaction" if message.HasField("reactionMessage") else "text", "to": to}
     if peer_pn:
         attrs["peer_recipient_pn"] = peer_pn
+    if edit:
+        attrs["edit"] = edit
     ack = await account.client.send_and_wait(Node("message", attrs, content), identifier)
     if ack.attrs.get("error"):
         raise SystemExit(f"send failed: {ack.describe()}")
@@ -2516,6 +2537,47 @@ async def command_react(args: argparse.Namespace) -> None:
         reaction.key.ID = args.id
         reaction.text = args.emoji
         reaction.senderTimestampMS = int(time.time() * 1000)
+        await send_dm(account, to, message)
+        await asyncio.sleep(3)
+    finally:
+        await account.close()
+
+
+async def command_edit(args: argparse.Namespace) -> None:
+    """Edits one of the account's messages in the self chat (whatsmeow BuildEdit: MESSAGE_EDIT inside
+    editedMessage, node edit="1")."""
+    session = Session.load()
+    to = JID(session.lid.user, LID_SERVER)
+    account = Account(session, verbose=args.verbose)
+    await account.start()
+    try:
+        message = waE2E.Message()
+        protocol = message.editedMessage.message.protocolMessage
+        protocol.key.remoteJID = str(to)
+        protocol.key.fromMe = True
+        protocol.key.ID = args.id
+        protocol.type = waE2E.ProtocolMessage.MESSAGE_EDIT
+        protocol.editedMessage.conversation = args.text
+        protocol.timestampMS = int(time.time() * 1000)
+        await send_dm(account, to, message)
+        await asyncio.sleep(3)
+    finally:
+        await account.close()
+
+
+async def command_revoke(args: argparse.Namespace) -> None:
+    """Deletes one of the account's messages in the self chat for everyone (whatsmeow BuildRevoke, node edit="7")."""
+    session = Session.load()
+    to = JID(session.lid.user, LID_SERVER)
+    account = Account(session, verbose=args.verbose)
+    await account.start()
+    try:
+        message = waE2E.Message()
+        protocol = message.protocolMessage
+        protocol.key.remoteJID = str(to)
+        protocol.key.fromMe = True
+        protocol.key.ID = args.id
+        protocol.type = waE2E.ProtocolMessage.REVOKE
         await send_dm(account, to, message)
         await asyncio.sleep(3)
     finally:
@@ -3316,6 +3378,13 @@ def main() -> None:
     react.add_argument("--emoji", default="👍")
     react.add_argument("--from-me", action="store_true", help="the reacted message is the account's own")
     react.set_defaults(handler=command_react)
+    edit = commands.add_parser("edit", help="edit one of the account's messages in the self chat")
+    edit.add_argument("--id", required=True)
+    edit.add_argument("--text", required=True)
+    edit.set_defaults(handler=command_edit)
+    revoke = commands.add_parser("revoke", help="delete one of the account's messages in the self chat for everyone")
+    revoke.add_argument("--id", required=True)
+    revoke.set_defaults(handler=command_revoke)
     commands.add_parser("typing", help="send presence and typing in the self chat").set_defaults(handler=command_typing)
     resend = commands.add_parser("resend", help="ask the phone for one message by its key (prints kinds, never text)")
     resend.add_argument("--chat", required=True)

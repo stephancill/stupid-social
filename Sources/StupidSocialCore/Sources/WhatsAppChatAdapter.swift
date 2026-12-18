@@ -3,11 +3,14 @@ import Foundation
 /// One WhatsApp chat. Messages come from the account's WhatsApp store, which history sync and the live connection
 /// fill, so the newest page is everything the device has; paging back past it asks the phone for older messages
 /// (on-demand history), one request at a time. Photos, videos, voice messages, stickers and files load lazily
-/// through `wamedia:` URLs. The chat refreshes when the connection stores something for it. Sends text in
-/// one-to-one chats  and sends read receipts as
-/// messages are read.
+/// through `wamedia:` URLs. The chat refreshes when the connection stores something for it. Sends text, media and
+/// voice messages, edits and deletes the user's messages, forwards text natively, mentions group members, and sends
+/// read receipts as messages are read.
 @MainActor
-public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadOnlyAccess, ChatAudioPreviewing, ChatReactionSending, ChatTyping, ChatMembersListing, ChatPhoneNumberSharing, ChatVoiceSending, ChatMuting, ChatArchiving {
+public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadOnlyAccess, ChatAudioPreviewing, ChatReactionSending, ChatTyping, ChatMembersListing,
+    ChatPhoneNumberSharing, ChatVoiceSending, ChatVideoSending, ChatMuting, ChatArchiving, ChatEditing, ChatDeleting, ChatReadReceipts, ChatForwarding, ChatMentioning,
+    ChatReferenceResolving
+{
     public let network = ChatNetwork.whatsapp
     public var canReply: Bool {
         !isReadOnly
@@ -56,6 +59,14 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
     private var readUpTo: Date?
     /// Others' unread messages last rendered, which a read receipt names.
     private var unread: [WhatsAppMessage] = []
+    /// The user's messages up to this time were read by someone else in the chat.
+    private var seenUpTo: Date?
+    private var isSelfChat = false
+    /// A group's other members, for mention suggestions.
+    private var members: [String] = []
+    public private(set) var mentionNames: [String: String] = [:]
+    public private(set) var referencedMessages: [String: ChatMessage] = [:]
+    public let unavailableReferences: Set<String> = []
     private var observation: UUID?
 
     public init(client: WhatsAppClient, liveFeed: WhatsAppLiveFeed?, accountId: String, chatJID: String, title: String) {
@@ -85,11 +96,13 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
         let avatarURL: URL?
         var historyStart: String?
         var legacyMediaAnchor: String?
+        var seenUpTo: Date?
+        var isSelfChat: Bool?
     }
 
     public func state() -> Data? {
         try? JSONEncoder().encode(State(names: names, avatars: avatars, readUpTo: readUpTo, title: info.title, avatarURL: info.avatarURL,
-                                        historyStart: historyStart, legacyMediaAnchor: legacyMediaAnchor))
+                                        historyStart: historyStart, legacyMediaAnchor: legacyMediaAnchor, seenUpTo: seenUpTo, isSelfChat: isSelfChat))
     }
 
     public func restore(state data: Data) {
@@ -101,6 +114,8 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
         info.avatarURL = state.avatarURL
         historyStart = state.historyStart
         legacyMediaAnchor = state.legacyMediaAnchor
+        seenUpTo = state.seenUpTo
+        isSelfChat = state.isSelfChat ?? false
     }
 
     // MARK: Loading
@@ -138,6 +153,10 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
         if let title = page.title {
             info.title = title
         }
+        seenUpTo = page.seenUpTo
+        isSelfChat = page.isSelfChat
+        members = page.members
+        mentionNames = Dictionary(page.mentionNames.map { (Self.user(of: $0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
         isReadOnly = await !client.canSend(to: chatJID)
         return try ChatPage(records: page.messages.map(Self.record), earlier: earlierCursor(oldest: page.messages.first))
     }
@@ -292,9 +311,11 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
         await refreshNewest()
     }
 
+    /// Read receipts and names change without the messages changing, so the chat draws again either way.
     private func refreshNewest() async {
         do {
             try await history?.apply(newest: fetch(.newest))
+            onChange?()
         } catch {
             onError?(error)
         }
@@ -306,7 +327,7 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
         pauseTyping?.cancel()
         lastTypingSent = nil
         if let attachment = message.attachment {
-            let media = await WhatsAppOutgoingMedia.make(data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename, isImage: attachment.isImage)
+            let media = try await WhatsAppOutgoingMedia.make(data: attachment.data, mimeType: attachment.mimeType, filename: attachment.filename, isImage: attachment.isImage)
             let sent = try await client.sendMedia(media, caption: message.text, to: chatJID, replyTo: message.replyToId, accountId: accountId)
             try history?.write([Self.record(sent)])
             return sent.id
@@ -375,6 +396,7 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
                 ChatReaction(emoji: emoji, count: reactors.count, includesYou: reactors.contains { $0.key == ownUser })
             }.sorted { $0.count == $1.count ? $0.emoji < $1.emoji : $0.count > $1.count }
         }
+        resolveQuotes(of: messages)
         return ChatRendering(messages: messages.map(chatMessage), reactions: reactions)
     }
 
@@ -394,7 +416,8 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
             [ChatMessageButton(id: String(index), title: button.title, action: Self.action(of: button))]
         }
         return ChatMessage(id: message.id, sender: sender, timestamp: message.timestamp, text: text, embeds: embeds, replyToId: message.quotedId,
-                           isDeleted: message.isDeleted, isOwn: message.isFromMe, isEdited: message.editedAt != nil, buttons: buttons)
+                           isDeleted: message.isDeleted, isOwn: message.isFromMe, isEdited: message.editedAt != nil && !message.isDeleted, buttons: buttons,
+                           forwardedFrom: message.forwardingScore != nil && !message.isDeleted ? ChatForwardOrigin(name: nil) : nil)
     }
 
     /// Replies to a business aren't sent, so those buttons show dimmed.
@@ -442,5 +465,111 @@ public extension WhatsAppChatAdapter {
 
     func setArchived(_ archived: Bool) async throws {
         try await client.setArchived(chat: chatJID, archived: archived)
+    }
+}
+
+// MARK: Editing and deleting
+
+public extension WhatsAppChatAdapter {
+    /// WhatsApp's apps offer editing for 15 minutes after sending.
+    static let editTimeLimit: TimeInterval = 15 * 60
+    /// "Delete for everyone" is offered for about two and a half days after sending.
+    static let deleteTimeLimit: TimeInterval = 60 * 3600
+
+    /// Text messages only: a caption edit's shape isn't validated yet.
+    func editableText(of message: ChatMessage) -> String? {
+        guard !message.isSending, let original = loaded[message.id], original.isFromMe, !original.isDeleted, original.media == nil, original.buttons == nil,
+              let text = original.text, !text.isEmpty, Date().timeIntervalSince(original.timestamp) < Self.editTimeLimit
+        else { return nil }
+        return text
+    }
+
+    func edit(_ messageId: String, text: String) async throws {
+        let edited = try await client.sendEdit(text, of: messageId, in: chatJID)
+        try history?.write([Self.record(edited)])
+    }
+
+    func canDelete(_ message: ChatMessage) -> Bool {
+        guard !message.isSending, let original = loaded[message.id] else { return false }
+        return original.isFromMe && !original.isDeleted && Date().timeIntervalSince(original.timestamp) < Self.deleteTimeLimit
+    }
+
+    /// Deleted for everyone; the message stays as "This message was deleted", as in WhatsApp.
+    func delete(_ messageId: String) async throws {
+        let deleted = try await client.sendRevoke(of: messageId, in: chatJID)
+        try history?.write([Self.record(deleted)])
+    }
+}
+
+// MARK: Read receipts
+
+public extension WhatsAppChatAdapter {
+    /// WhatsApp shows none in the chat with yourself.
+    func receipt(for message: ChatMessage) -> ChatReceipt? {
+        guard !isSelfChat, message.isOwn, !message.isDeleted, let timestamp = message.timestamp else { return nil }
+        return timestamp <= (seenUpTo ?? .distantPast) ? .seen : .sent
+    }
+}
+
+// MARK: Forwarding
+
+public extension WhatsAppChatAdapter {
+    /// Text messages forward natively, marked forwarded; media goes as a copy, which uploads the file again.
+    func forwardReference(for message: ChatMessage) -> String? {
+        guard !message.isSending, let original = loaded[message.id], !original.isDeleted, original.media == nil, original.buttons == nil,
+              original.text?.isEmpty == false
+        else { return nil }
+        return "\(chatJID)|\(original.id)"
+    }
+
+    func forward(reference: String) async throws -> String? {
+        let parts = reference.split(separator: "|", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { throw WhatsAppError.unsupported }
+        let sent = try await client.forwardText(parts[1], from: parts[0], to: chatJID)
+        try history?.write([Self.record(sent)])
+        return sent.id
+    }
+}
+
+// MARK: Mentions and quotes
+
+public extension WhatsAppChatAdapter {
+    /// WhatsApp writes a mention as `@` and the person's number or LID in the text, naming them in
+    /// `contextInfo.mentionedJID`.
+    var mentionPattern: NSRegularExpression? {
+        try? NSRegularExpression(pattern: #"(?<![\w@])@\d{5,}(?!\d)"#)
+    }
+
+    /// The group's other members whose name or number matches.
+    func mentionSuggestions(for query: String) -> [ChatUser] {
+        guard isGroup else { return [] }
+        let query = query.lowercased()
+        return members.compactMap { jid -> ChatUser? in
+            let user = Self.user(of: jid)
+            let name = mentionNames[user]
+            guard query.isEmpty || name?.lowercased().contains(query) == true || user.hasPrefix(query) else { return nil }
+            return ChatUser(id: user, name: name ?? "+\(user)", avatarURL: avatars[jid])
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        .prefix(20).map(\.self)
+    }
+
+    internal nonisolated static func user(of jid: String) -> String {
+        String(jid.prefix { $0 != "@" })
+    }
+}
+
+extension WhatsAppChatAdapter {
+    /// Replies to messages the device doesn't have show the quote WhatsApp sent with them.
+    func resolveQuotes(of messages: [WhatsAppMessage]) {
+        for message in messages {
+            guard let id = message.quotedId, let text = message.quotedText, referencedMessages[id] == nil, loaded[id] == nil,
+                  history.flatMap({ try? $0.record(id: id) }) == nil
+            else { continue }
+            let isOwn = message.quotedSender.map { $0 == ownUser || Self.user(of: $0) == ownUser.map(Self.user(of:)) } ?? false
+            let sender = message.quotedSender ?? ""
+            referencedMessages[id] = ChatMessage(id: id, sender: ChatUser(id: isOwn ? "me" : sender, name: isOwn ? "You" : names[sender], avatarURL: isOwn ? nil : avatars[sender]),
+                                                 timestamp: nil, text: text, isOwn: isOwn)
+        }
     }
 }

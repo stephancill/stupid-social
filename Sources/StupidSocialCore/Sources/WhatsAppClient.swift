@@ -45,6 +45,8 @@ public enum WhatsAppError: Error, Equatable {
     /// The phone no longer has the file either.
     case mediaUnavailable
     case upload
+    /// A video couldn't be converted to MPEG-4 for sending.
+    case videoConversion
 }
 
 /// What changed in the store, for the Chats list and open chats.
@@ -76,6 +78,13 @@ public struct WhatsAppChatPage: Sendable {
     /// The chat's picture, and senders' pictures by JID, as far as they are looked up.
     public let avatarURL: URL?
     public let avatars: [String: URL]
+    /// The user's messages up to this time were read by someone else in the chat.
+    public var seenUpTo: Date?
+    /// The chat with the user's own number, where WhatsApp shows no read receipts.
+    public var isSelfChat = false
+    /// A group's other members by JID, with their names, for mentions; names of people messages mention too.
+    public var mentionNames: [String: String] = [:]
+    public var members: [String] = []
 }
 
 /// The linked device's own keys, in the Keychain: never synchronizable, since each device is its own WhatsApp
@@ -972,7 +981,9 @@ public actor WhatsAppClient {
                     pending.chats.insert(chat)
                 }
             case .messageEdit:
+                // Only the sender edits a message: an edit from the user's devices changes only their messages.
                 if let target = protocolMessage.key?.id, let edited = protocolMessage.editedMessage,
+                   store.messages(in: chat).first(where: { $0.id == target })?.isFromMe == isFromMe,
                    store.modifyMessage(target, in: chat, { $0.text = Self.text(of: edited.unwrapped) ?? $0.text; $0.editedAt = timestamp })
                 {
                     pending.chats.insert(chat)
@@ -989,11 +1000,14 @@ public actor WhatsAppClient {
         let label = text == nil ? Self.label(of: content) ?? "Unsupported message" : nil
         let context = content.extendedText?.contextInfo ?? content.media?.contextInfo
         let quotedSender = context?.participant.flatMap { WhatsAppJID(string: $0)?.nonAD.description }
+        let quotedText = context?.quotedMessage.map(\.unwrapped).flatMap { Self.text(of: $0) ?? Self.label(of: $0) }
         let business = content.business
         let buttons = business?.buttons.map(Self.button)
+        let mentioned = context?.mentionedJIDs.compactMap { WhatsAppJID(string: $0)?.nonAD.description } ?? []
         let stored = WhatsAppMessage(id: id, sender: sender, isFromMe: isFromMe, timestamp: timestamp, text: text, label: label, quotedId: context?.stanzaID,
                                      reactions: reactions, media: (content.media ?? business?.media).map(Self.media), quotedSender: quotedSender,
-                                     buttons: buttons?.isEmpty == false ? buttons : nil)
+                                     buttons: buttons?.isEmpty == false ? buttons : nil, quotedText: context?.stanzaID == nil ? nil : quotedText,
+                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned)
         if store.upsert([stored], in: chat), live {
             store.updateChat(chat) { chat in
                 if isFromMe {
@@ -1058,13 +1072,22 @@ public actor WhatsAppClient {
     }
 
     private func handleReceipt(_ node: WhatsAppNode) {
-        // The user read messages on another of their devices.
-        guard node.attr("type") == "read-self", let from = node.jid("from") else { return }
-        let chat = canonicalChat(node.jid("recipient") ?? from)
-        let time = node.attr("t").flatMap(Double.init).map { Date(timeIntervalSince1970: $0) } ?? Date()
-        store.updateChat(chat) {
-            $0.readUpTo = max($0.readUpTo ?? .distantPast, time)
-            $0.unreadCount = 0
+        let type = node.attr("type")
+        guard type == "read" || type == "read-self" || type == "played", let source = source(of: node) else { return }
+        let chat = canonicalChat(source.chat)
+        if source.isFromMe {
+            // The user read messages on another of their devices.
+            guard type != "played" else { return }
+            let time = node.attr("t").flatMap(Double.init).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            store.updateChat(chat) {
+                $0.readUpTo = max($0.readUpTo ?? .distantPast, time)
+                $0.unreadCount = 0
+            }
+        } else {
+            // Someone read the user's messages: the receipt names them (`id`, then `<list><item id>`).
+            let ids = Set([node.attr("id")].compactMap(\.self) + (node.child("list")?.children.compactMap { $0.attr("id") } ?? []))
+            guard let newest = store.messages(in: chat).filter({ $0.isFromMe && ids.contains($0.id) }).map(\.timestamp).max() else { return }
+            store.updateChat(chat) { $0.seenUpTo = max($0.seenUpTo ?? .distantPast, newest) }
         }
         pending.chats.insert(chat)
     }
@@ -1152,10 +1175,25 @@ public actor WhatsAppClient {
                 let time = Date(timeIntervalSince1970: TimeInterval(max(conversation.conversationTimestamp, conversation.lastMsgTimestamp)))
                 if time > (stored.lastTimestamp ?? .distantPast) { stored.lastTimestamp = time }
             } }
+            var seenUpTo: Date?
             for info in conversation.messages {
-                guard let message = info.message, let key = info.key, let id = key.id else { continue }
+                guard let key = info.key, let id = key.id else { continue }
                 let isFromMe = key.fromMe == true
                 let sender = isFromMe ? own : (key.participant ?? info.participant ?? key.remoteJID ?? chat)
+                let time = Date(timeIntervalSince1970: TimeInterval(info.messageTimestamp))
+                // Read (4) or played (5) by the other person; in a group, a member's read or played time.
+                if isFromMe, (info.status ?? 0) >= 4 || info.userReceipts.contains(where: { ($0.readTimestamp ?? 0) > 0 || ($0.playedTimestamp ?? 0) > 0 }) {
+                    seenUpTo = max(seenUpTo ?? .distantPast, time)
+                }
+                guard let message = info.message else {
+                    // A message deleted for everyone comes as a revoke stub without its content.
+                    if info.isRevoked {
+                        let deleted = WhatsAppMessage(id: id, sender: WhatsAppJID(string: sender)?.nonAD.description ?? sender, isFromMe: isFromMe, timestamp: time,
+                                                      text: nil, label: nil, isDeleted: true)
+                        if store.upsert([deleted], in: chat) { pending.chats.insert(chat) }
+                    }
+                    continue
+                }
                 var reactions: [String: String] = [:]
                 for reaction in info.reactions {
                     guard let emoji = reaction.text, !emoji.isEmpty, let reactionKey = reaction.key else { continue }
@@ -1163,7 +1201,10 @@ public actor WhatsAppClient {
                     reactions[WhatsAppJID(string: reactor)?.nonAD.description ?? reactor] = emoji
                 }
                 apply(message, id: id, chat: chat, sender: WhatsAppJID(string: sender)?.nonAD.description ?? sender, isFromMe: isFromMe,
-                      timestamp: Date(timeIntervalSince1970: TimeInterval(info.messageTimestamp)), live: false, reactions: reactions)
+                      timestamp: time, live: false, reactions: reactions)
+            }
+            if let seenUpTo, store.chat(chat) != nil {
+                store.updateChat(chat) { $0.seenUpTo = max($0.seenUpTo ?? .distantPast, seenUpTo) }
             }
         }
         if isOnDemand {
@@ -2024,6 +2065,7 @@ public actor WhatsAppClient {
             resend["t"] = retry["t"]
             resend["participant"] = node["participant"]
             resend["recipient"] = node["recipient"]
+            resend["edit"] = Self.editAttribute(recent.message).map { .string($0) }
             try await send(resend)
         } catch {
             logger.info("WhatsApp retry resend failed: \(String(describing: error), privacy: .public)")
@@ -2036,14 +2078,20 @@ public actor WhatsAppClient {
     public func sendText(_ text: String, to chat: String, replyTo: String? = nil) async throws -> WhatsAppMessage {
         let quoted = replyTo.flatMap { id in store.messages(in: chat).first { $0.id == id } }
         let own = device?.jid?.nonAD.description ?? ""
-        let context = quoted.map { quoted in
+        let mentions = mentionedJIDs(in: text, chat: chat)
+        var context = quoted.map { quoted in
             WhatsAppProto.ContextInfo(stanzaID: quoted.id, participant: quoted.isFromMe ? own : quoted.sender, quotedMessage: .text(quoted.text ?? ""))
+        }
+        if !mentions.isEmpty {
+            context = context ?? WhatsAppProto.ContextInfo()
+            context?.mentionedJIDs = mentions
         }
         let message = WhatsAppProto.Message.text(text, contextInfo: context)
         let (id, timestamp) = try await send(message, to: chat)
         guard let ownJID = device?.jid else { throw WhatsAppError.notLinked }
         let sent = WhatsAppMessage(id: id, sender: ownJID.nonAD.description, isFromMe: true, timestamp: timestamp, text: text, label: nil,
-                                   quotedId: quoted?.id, quotedSender: context?.participant)
+                                   quotedId: quoted?.id, quotedSender: quoted == nil ? nil : context?.participant,
+                                   quotedText: quoted.map { $0.text ?? $0.label ?? "" }, mentionedJIDs: mentions.isEmpty ? nil : mentions)
         store.upsert([sent], in: chat)
         store.updateChat(chat) {
             $0.unreadCount = 0
@@ -2163,6 +2211,82 @@ public actor WhatsAppClient {
         flush()
     }
 
+    /// Changes the text of one of the user's text messages (whatsmeow BuildEdit). WhatsApp's apps allow it for 15
+    /// minutes after sending; the store shows the edit once the server accepted it.
+    public func sendEdit(_ text: String, of messageId: String, in chat: String) async throws -> WhatsAppMessage {
+        guard let target = message(messageId, in: chat), target.isFromMe, !target.isDeleted, target.media == nil else { throw WhatsAppError.unsupported }
+        let mentions = mentionedJIDs(in: text, chat: chat)
+        let content = WhatsAppProto.Message.text(text, contextInfo: mentions.isEmpty ? nil : WhatsAppProto.ContextInfo(mentionedJIDs: mentions))
+        let key = WhatsAppProto.MessageKey(remoteJID: chat, fromMe: true, id: messageId)
+        let (_, timestamp) = try await send(.edit(of: key, content: content, timestampMS: Int64(Date().timeIntervalSince1970 * 1000)), to: chat)
+        _ = store.modifyMessage(messageId, in: chat) {
+            $0.text = text
+            $0.editedAt = timestamp
+            $0.mentionedJIDs = mentions.isEmpty ? nil : mentions
+        }
+        pending.chats.insert(chat)
+        flush()
+        guard let edited = message(messageId, in: chat) else { throw WhatsAppError.unsupported }
+        return edited
+    }
+
+    /// Deletes one of the user's messages for everyone (whatsmeow BuildRevoke); it stays as "This message was
+    /// deleted", as WhatsApp shows it.
+    public func sendRevoke(of messageId: String, in chat: String) async throws -> WhatsAppMessage {
+        guard let target = message(messageId, in: chat), target.isFromMe, !target.isDeleted else { throw WhatsAppError.unsupported }
+        let key = WhatsAppProto.MessageKey(remoteJID: chat, fromMe: true, id: messageId)
+        _ = try await send(.revoke(of: key), to: chat)
+        _ = store.modifyMessage(messageId, in: chat) {
+            $0.isDeleted = true
+            $0.text = nil
+            $0.label = nil
+        }
+        pending.chats.insert(chat)
+        flush()
+        guard let deleted = message(messageId, in: chat) else { throw WhatsAppError.unsupported }
+        return deleted
+    }
+
+    /// Forwards a text message from another of the account's chats, marked forwarded as WhatsApp marks it
+    /// (`contextInfo.isForwarded`, `forwardingScore` one more than the original's).
+    public func forwardText(_ messageId: String, from source: String, to chat: String) async throws -> WhatsAppMessage {
+        guard let original = message(messageId, in: source), !original.isDeleted, original.media == nil, original.buttons == nil,
+              let text = original.text, !text.isEmpty
+        else { throw WhatsAppError.unsupported }
+        let score = (original.forwardingScore ?? 0) + 1
+        let (id, timestamp) = try await send(.text(text, contextInfo: WhatsAppProto.ContextInfo(forwardingScore: score, isForwarded: true)), to: chat)
+        guard let ownJID = device?.jid else { throw WhatsAppError.notLinked }
+        let sent = WhatsAppMessage(id: id, sender: ownJID.nonAD.description, isFromMe: true, timestamp: timestamp, text: text, label: nil, forwardingScore: score)
+        store.upsert([sent], in: chat)
+        store.updateChat(chat) {
+            $0.unreadCount = 0
+            $0.readUpTo = timestamp
+        }
+        pending.chats.insert(chat)
+        flush()
+        return sent
+    }
+
+    /// Group members the text mentions as `@<user>`, as the group addresses them (LIDs in LID-addressed groups).
+    private func mentionedJIDs(in text: String, chat: String) -> [String] {
+        guard chat.hasSuffix("@\(WhatsAppJID.Server.group)"), text.contains("@") else { return [] }
+        let members = store.directory.groupMembers?[chat] ?? []
+        let byUser = Dictionary(members.map { (String($0.jid.prefix { $0 != "@" }), $0.jid) }, uniquingKeysWith: { first, _ in first })
+        var mentioned: [String] = []
+        for user in Self.mentionedUsers(in: text) {
+            if let jid = byUser[user], !mentioned.contains(jid) {
+                mentioned.append(jid)
+            }
+        }
+        return mentioned
+    }
+
+    /// The `@<digits>` users written in text, in order.
+    static func mentionedUsers(in text: String) -> [String] {
+        let pattern = /@(\d{5,})/
+        return text.matches(of: pattern).map { String($0.output.1) }
+    }
+
     /// One-to-one send in LID addressing: the recipient's devices get the message and the user's other devices a
     /// `DeviceSentMessage`, with the recipient's privacy token. Returns the id and the server's time.
     private func send(_ message: WhatsAppProto.Message, to chat: String) async throws -> (String, Date) {
@@ -2208,6 +2332,9 @@ public actor WhatsAppClient {
             }
         }
         let (type, mediaType) = Self.messageType(message)
+        let edit = Self.editAttribute(message)
+        // Edits, deletions and reactions a device can't decrypt aren't shown as "Waiting for this message".
+        let hidesDecryptFailure = edit != nil || type == "reaction"
         var participants: [WhatsAppNode] = []
         var includesIdentity = false
         for target in targets where store.hasSession(address: target.signalAddress) {
@@ -2216,6 +2343,9 @@ public actor WhatsAppClient {
             var enc = WhatsAppNode("enc", ["v": "2", "type": .string(encrypted.type.rawValue)], bytes: encrypted.data)
             if !isGroup, let mediaType {
                 enc["mediatype"] = .string(mediaType)
+            }
+            if hidesDecryptFailure {
+                enc["decrypt-fail"] = "hide"
             }
             var to = WhatsAppNode("to", children: [enc])
             to["jid"] = .jid(target)
@@ -2230,6 +2360,9 @@ public actor WhatsAppClient {
             if let mediaType {
                 enc["mediatype"] = .string(mediaType)
             }
+            if hidesDecryptFailure {
+                enc["decrypt-fail"] = "hide"
+            }
             children.append(enc)
         }
         if includesIdentity {
@@ -2242,6 +2375,9 @@ public actor WhatsAppClient {
         node["to"] = .jid(recipient)
         if let phoneNumber {
             node["peer_recipient_pn"] = .jid(phoneNumber)
+        }
+        if let edit {
+            node["edit"] = .string(edit)
         }
         if isGroup {
             // whatsmeow participantListHashV2: "2:" and the base64 of the first 6 bytes of SHA-256 over the sorted
@@ -2268,6 +2404,23 @@ public actor WhatsAppClient {
             recentSent[recentSentOrder.removeFirst()] = nil
         }
         return (id, timestamp)
+    }
+
+    /// The message node's `edit` attribute (whatsmeow getEditAttribute): "1" for an edit, "7" for deleting the
+    /// user's own message or taking a reaction back, "8" for an admin deleting someone else's.
+    static func editAttribute(_ message: WhatsAppProto.Message) -> String? {
+        let content = message.unwrapped
+        if let protocolMessage = content.protocolMessage, let key = protocolMessage.key {
+            switch protocolMessage.kind {
+            case .revoke: return key.fromMe == true ? "7" : "8"
+            case .messageEdit: return protocolMessage.editedMessage == nil ? nil : "1"
+            default: return nil
+            }
+        }
+        if let reaction = content.reaction, (reaction.text ?? "").isEmpty {
+            return "7"
+        }
+        return nil
     }
 
     /// The node's `type` and the `enc`'s `mediatype` (whatsmeow getTypeFromMessage, getMediaTypeFromMessage).
@@ -2435,10 +2588,18 @@ public actor WhatsAppClient {
         let avatars = senders.reduce(into: [String: URL]()) { result, sender in
             result[sender] = store.avatarURL(for: sender)
         }
-        return WhatsAppChatPage(
+        var page = WhatsAppChatPage(
             title: stored.map(store.title(for:)), messages: messages, names: names, readUpTo: readUpTo, isGroup: stored?.isGroup ?? chat.hasSuffix("@g.us"),
             avatarURL: store.avatarURL(for: chat), avatars: avatars,
         )
+        page.seenUpTo = stored?.seenUpTo
+        let own = ownUsers
+        page.isSelfChat = WhatsAppJID(string: chat).map { $0.server != WhatsAppJID.Server.group && own.contains($0.user) } ?? false
+        page.members = (store.directory.groupMembers?[chat] ?? []).map(\.jid).filter { !own.contains(String($0.prefix { $0 != "@" })) }
+        for jid in Set(page.members + messages.flatMap { $0.mentionedJIDs ?? [] }) {
+            page.mentionNames[jid] = store.name(forUserJID: jid) ?? names[jid]
+        }
+        return page
     }
 
     func summary(for chat: WhatsAppChat) -> ChatSummary {

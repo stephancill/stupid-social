@@ -206,6 +206,9 @@ Observed X behavior:
 - Chats and senders show their WhatsApp profile pictures where people share them.
 - Photos, videos, GIFs, voice messages, stickers and files show in chats and download only when shown; old files WhatsApp's servers no longer keep are asked of the phone again when opened. Scrolling back past what the device has asks the phone for older messages.
 - In one-to-one chats the user can send photos, videos, files and voice messages, reply to and react to messages, and others see them typing; replies, reactions and the other person's typing show in every chat. While a WhatsApp chat is open the user shows as online, as on WhatsApp Web.
+- The user can edit the text of their own text messages for 15 minutes after sending and delete their own messages for everyone for about two and a half days, as WhatsApp's apps allow; deleted messages stay as "This message was deleted", and others' edits and deletions show the same way, with "edited" by the time. Photo captions can't be edited yet.
+- The user's messages show as sent, or seen once the other person (in a group, anyone) read them, from WhatsApp's read receipts; the chat with yourself shows none.
+- Videos from Photos and the camera send as MPEG-4 at up to 720p, as WhatsApp's apps send them. Forwarding a text message to another WhatsApp chat of the same account is WhatsApp's own forward, marked forwarded; messages WhatsApp marks as forwarded show "Forwarded". In groups, @ suggests members, sends a mention WhatsApp notifies, and mentions show by name. A reply to a message the device doesn't have shows the quote WhatsApp sent with it.
 - Tapping a group's title shows its description and members.
 - Groups work like one-to-one chats, except where only admins may send. New groups show on the Chats screen before they have messages.
 - Not supported yet: starting chats, calls, status updates, channels and communities' announcement settings.

@@ -618,6 +618,33 @@ public extension WhatsAppProto {
             return Message(proto: message)
         }
 
+        /// Replaces the text of the user's message `key` (whatsmeow BuildEdit): a `MESSAGE_EDIT` protocol message
+        /// inside `editedMessage`, with the new content and the time in ms.
+        public static func edit(of key: MessageKey, content: Message, timestampMS: Int64) -> Message {
+            var protocolMessage = ProtoMessage()
+            protocolMessage.set(1, key.proto)
+            protocolMessage.set(2, ProtocolMessage.Kind.messageEdit.rawValue)
+            protocolMessage.set(14, content.proto)
+            protocolMessage.set(15, timestampMS)
+            var inner = ProtoMessage()
+            inner.set(Field.protocolMessage, protocolMessage)
+            var wrapper = ProtoMessage()
+            wrapper.set(1, inner)
+            var message = ProtoMessage()
+            message.set(Field.edited, wrapper)
+            return Message(proto: message)
+        }
+
+        /// Deletes message `key` for everyone (whatsmeow BuildRevoke): a `REVOKE` protocol message.
+        public static func revoke(of key: MessageKey) -> Message {
+            var protocolMessage = ProtoMessage()
+            protocolMessage.set(1, key.proto)
+            protocolMessage.set(2, ProtocolMessage.Kind.revoke.rawValue)
+            var message = ProtoMessage()
+            message.set(Field.protocolMessage, protocolMessage)
+            return Message(proto: message)
+        }
+
         /// What our other devices get for a message we send: the message and its destination, with the
         /// message's `messageContextInfo` copied alongside (whatsmeow send.go).
         public static func deviceSent(_ message: Message, destinationJID: String) -> Message {
@@ -660,13 +687,20 @@ public extension WhatsAppProto {
         /// The quoted message's chat, when it isn't this chat.
         public var remoteJID: String?
         public var mentionedJIDs: [String]
+        /// How many times the message was forwarded on its way here; WhatsApp shows "Forwarded many times" from 5.
+        public var forwardingScore: UInt32?
+        public var isForwarded: Bool
 
-        public init(stanzaID: String? = nil, participant: String? = nil, quotedMessage: Message? = nil, remoteJID: String? = nil, mentionedJIDs: [String] = []) {
+        public init(stanzaID: String? = nil, participant: String? = nil, quotedMessage: Message? = nil, remoteJID: String? = nil, mentionedJIDs: [String] = [],
+                    forwardingScore: UInt32? = nil, isForwarded: Bool = false)
+        {
             self.stanzaID = stanzaID
             self.participant = participant
             self.quotedMessage = quotedMessage
             self.remoteJID = remoteJID
             self.mentionedJIDs = mentionedJIDs
+            self.forwardingScore = forwardingScore
+            self.isForwarded = isForwarded
         }
 
         public init(proto: ProtoMessage) {
@@ -675,6 +709,8 @@ public extension WhatsAppProto {
             quotedMessage = proto.message(3).map(Message.init)
             remoteJID = proto.string(4)
             mentionedJIDs = proto.repeatedStrings(15)
+            forwardingScore = proto.uint32(21)
+            isForwarded = proto.bool(22) ?? false
         }
 
         public var proto: ProtoMessage {
@@ -686,6 +722,8 @@ public extension WhatsAppProto {
             for jid in mentionedJIDs {
                 message.set(15, jid)
             }
+            if let forwardingScore { message.set(21, forwardingScore) }
+            if isForwarded { message.set(22, true) }
             return message
         }
     }
@@ -1073,6 +1111,8 @@ public extension WhatsAppProto {
         public var messageStubType: UInt64?
         public var messageStubParameters: [String]
         public var reactions: [Reaction]
+        /// When each group member received, read or played the user's message.
+        public var userReceipts: [UserReceipt]
 
         public init(proto: ProtoMessage) {
             key = proto.message(1).map(MessageKey.init)
@@ -1084,6 +1124,25 @@ public extension WhatsAppProto {
             messageStubType = proto.uint64(24)
             messageStubParameters = proto.repeatedStrings(26)
             reactions = proto.messages(41).map(Reaction.init)
+            userReceipts = proto.messages(40).map(UserReceipt.init)
+        }
+
+        /// `WebMessageInfo.StubType.REVOKE`: a message deleted for everyone, kept without its content.
+        public var isRevoked: Bool {
+            messageStubType == 1
+        }
+    }
+
+    /// waWeb `UserReceipt`: one group member's delivery, read and played times (seconds).
+    struct UserReceipt: WhatsAppProtoDecodable, Equatable {
+        public var userJID: String?
+        public var readTimestamp: Int64?
+        public var playedTimestamp: Int64?
+
+        public init(proto: ProtoMessage) {
+            userJID = proto.string(1)
+            readTimestamp = proto.int64(3)
+            playedTimestamp = proto.int64(4)
         }
     }
 

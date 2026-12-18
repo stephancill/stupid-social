@@ -23,8 +23,17 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
     public var quotedSender: String?
     /// A business message's buttons, such as a link to open.
     public var buttons: [WhatsAppButton]?
+    /// The quoted message's text (or what stands in for its content), for a reply to a message the device
+    /// doesn't have. Optional, like the fields below, so older stores decode.
+    public var quotedText: String?
+    /// Set when WhatsApp marks the message as forwarded: how many times it was forwarded on its way here.
+    public var forwardingScore: UInt32?
+    /// JIDs the text mentions as `@<user>`.
+    public var mentionedJIDs: [String]?
 
-    public init(id: String, sender: String, isFromMe: Bool, timestamp: Date, text: String?, label: String?, quotedId: String? = nil, isDeleted: Bool = false, editedAt: Date? = nil, reactions: [String: String] = [:], media: WhatsAppMedia? = nil, quotedSender: String? = nil, buttons: [WhatsAppButton]? = nil) {
+    public init(id: String, sender: String, isFromMe: Bool, timestamp: Date, text: String?, label: String?, quotedId: String? = nil, isDeleted: Bool = false, editedAt: Date? = nil, reactions: [String: String] = [:], media: WhatsAppMedia? = nil, quotedSender: String? = nil, buttons: [WhatsAppButton]? = nil,
+                quotedText: String? = nil, forwardingScore: UInt32? = nil, mentionedJIDs: [String]? = nil)
+    {
         self.id = id
         self.sender = sender
         self.isFromMe = isFromMe
@@ -38,6 +47,9 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
         self.media = media
         self.quotedSender = quotedSender
         self.buttons = buttons
+        self.quotedText = quotedText
+        self.forwardingScore = forwardingScore
+        self.mentionedJIDs = mentionedJIDs
     }
 }
 
@@ -164,6 +176,9 @@ public struct WhatsAppChat: Codable, Hashable, Sendable {
     /// Others' messages up to this time are read, once the app knows; until then `unreadCount` (from history
     /// sync) counts them.
     public var readUpTo: Date?
+    /// The user's messages up to this time were read by the other person (in a group, by anyone), from read
+    /// receipts and history sync. Optional so older directories decode.
+    public var seenUpTo: Date?
 
     public init(jid: String, name: String? = nil, unreadCount: Int = 0, markedUnread: Bool = false, muteEnd: Int64? = nil, isArchived: Bool = false, isPinned: Bool = false, lastTimestamp: Date? = nil, phoneNumberJID: String? = nil, readUpTo: Date? = nil) {
         self.jid = jid
@@ -430,6 +445,13 @@ final class WhatsAppStore {
                 if let stored = list[existing].media, message.media?.mediaKey == stored.mediaKey {
                     message.media = stored
                 }
+                // An edit or a deletion seen live stays, whatever an older copy says.
+                if list[existing].isDeleted, !message.isDeleted {
+                    message = list[existing]
+                } else if let editedAt = list[existing].editedAt, message.editedAt == nil {
+                    message.text = list[existing].text
+                    message.editedAt = editedAt
+                }
                 if list[existing] != message {
                     list[existing] = message
                     changed = true
@@ -476,6 +498,9 @@ final class WhatsAppStore {
                 target.lastTimestamp = max(target.lastTimestamp ?? .distantPast, merged.lastTimestamp ?? .distantPast)
                 if let readUpTo = merged.readUpTo {
                     target.readUpTo = max(target.readUpTo ?? .distantPast, readUpTo)
+                }
+                if let seenUpTo = merged.seenUpTo {
+                    target.seenUpTo = max(target.seenUpTo ?? .distantPast, seenUpTo)
                 }
                 // App state that named the LID before the phone-number chat existed.
                 if merged.isArchived { target.isArchived = true }
