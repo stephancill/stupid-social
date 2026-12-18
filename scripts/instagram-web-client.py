@@ -147,6 +147,7 @@ class InstagramWebClient:
         self.cached_csrf_token: str | None = None
         self.direct_device_id: str | None = None
         self.direct_sources: list[str] = []
+        self.bootload_sources: list[str] = []
         self._seed_cookies(credentials)
         self._load_cache()
 
@@ -369,6 +370,23 @@ class InstagramWebClient:
             raise SystemExit(f"{path} did not include IGDMqttWebDeviceID")
         self.direct_device_id = match.group(1)
         return match.group(1)
+
+    def direct_bundles(self, thread_fbid: str, directory: str, modules: list[str]) -> dict[str, Any]:
+        """Saves a thread page's scripts (and those of modules the web client bootloads, such as a dialog's) to
+        `directory`, so operation names, variables and payload shapes can be searched offline without loading the
+        page again. Prints the Direct operations found and their doc ids."""
+        os.makedirs(directory, exist_ok=True)
+        self.direct_page(f"/direct/t/{urllib.parse.quote(thread_fbid)}/")
+        sources = list(self.direct_sources)
+        if modules:
+            before = len(self.bootload_sources)
+            self.bootload_doc_ids(modules)
+            sources += self.bootload_sources[before:]
+        for index, source in enumerate(sources):
+            with open(os.path.join(directory, f"{index:03d}.js"), "w", encoding="utf-8") as handle:
+                handle.write(source)
+        operations = {name: doc for name, doc in sorted(self.doc_ids.items()) if name.startswith(("IGD", "useIGD", "IGDirect"))}
+        return {"scripts": len(sources), "directory": directory, "operations": operations}
 
     def direct_doc_id(self, operation: str, page_path: str) -> str:
         if operation not in self.doc_ids or not any(f'__d("{operation}.graphql"' in source for source in self.direct_sources):
@@ -656,9 +674,11 @@ class InstagramWebClient:
         doc_ids: dict[str, str] = {}
         for url in sorted({u.replace("\\/", "/") for u in re.findall(r'https:\\?/\\?/[^"]+?\.js[^"]*', text)}):
             try:
-                doc_ids.update(parse_doc_ids(self.request_text("GET", url, headers=self._base_asset_headers())))
+                source = self.request_text("GET", url, headers=self._base_asset_headers())
             except InstagramHTTPError:
                 continue
+            doc_ids.update(parse_doc_ids(source))
+            self.bootload_sources.append(source)
         self.doc_ids.update(doc_ids)
         self._save_cache()
         return doc_ids
@@ -801,6 +821,99 @@ class InstagramWebClient:
             },
         )
         return {"attachment_fbid": attachment_fbid, "result": result}
+
+    def upload_media(self, path: str, kind: str) -> str:
+        """Uploads a photo or video as the web composer does (WmiStartRuploadAndGetMercuryFallback): the file POSTed
+        to rupload's `messenger_image` or `messenger_video` consumer with `image_type`/`video_type: FILE_ATTACHMENT`
+        and `ig-u-ds-user-id`. Returns the attachment fbid for IGDirectMediaSendMutation."""
+        consumer, param_key = {"image": ("messenger_image", "image_type"), "video": ("messenger_video", "video_type")}[kind]
+        with open(path, "rb") as handle:
+            data = handle.read()
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".mp4": "video/mp4", ".mov": "video/quicktime"}[os.path.splitext(path)[1].lower()]
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "*/*",
+            "Origin": BASE_URL,
+            "Referer": BASE_URL + "/",
+            "X-Entity-Name": os.path.basename(path),
+            "X-Entity-Type": mime,
+            "X-Entity-Length": str(len(data)),
+            "Offset": "0",
+            "ig-u-ds-user-id": self.viewer_fbid(),
+            param_key: "FILE_ATTACHMENT",
+            "Content-Type": mime,
+        }
+        text = self.request_text("POST", f"https://rupload.instagram.com/{consumer}/{uuid.uuid4()}", headers=headers, body=data)
+        response = json.loads(text.removeprefix("for (;;);"))
+        media_id = response.get("media_id_str") or response.get("media_id")
+        if media_id is None:
+            raise SystemExit(f"{kind} upload returned no media id: {text[:300]}")
+        return str(media_id)
+
+    def direct_send_media(self, thread_fbid: str, path: str, kind: str, reply_to_message_id: str | None = None) -> dict[str, Any]:
+        """Sends one photo or video (IGDMAPISendMediaMessage): the upload, then IGDirectMediaSendMutation with its
+        fbid. The web composer sends each file as its own message, and text separately."""
+        attachment_fbid = self.upload_media(path, kind)
+        result = self.direct_graphql(
+            "IGDirectMediaSendMutation",
+            f"/direct/t/{urllib.parse.quote(thread_fbid)}/",
+            "xig_direct_media_send_with_slide_messaging_response",
+            {
+                "attachment_fbid": attachment_fbid,
+                "forwarded_from_thread_id": None,
+                "is_forwarded_from_own_message": None,
+                "offline_threading_id": offline_threading_id(),
+                "reply_to_message_id": reply_to_message_id,
+                "thread_id": thread_fbid,
+            },
+        )
+        return {"attachment_fbid": attachment_fbid, "result": result}
+
+    def direct_edit(self, thread_fbid: str, message_id: str, text: str) -> dict[str, Any]:
+        """Edits one of the viewer's text messages (IGDMAPIEditMessage → IGDirectEditMessageMutation). The web client
+        offers it for 15 minutes after sending (getIsMessageTimeBelowEditThresholdOffMsys: 900 s)."""
+        result = self.direct_graphql(
+            "IGDirectEditMessageMutation",
+            f"/direct/t/{urllib.parse.quote(thread_fbid)}/",
+            "direct_edit_message_with_slide_messaging_response",
+            {
+                "body": {"sensitive_string_value": text},
+                "offline_threading_id": offline_threading_id(),
+                "target_message_id": message_id,
+                "thread_id": thread_fbid,
+            },
+        )
+        if not (result.get("data") or {}).get("direct_edit_message_with_slide_messaging_response"):
+            raise SystemExit(f"edit was not applied: {json.dumps(result)[:500]}")
+        return result
+
+    def direct_mute(self, thread_fbid: str, seconds: int) -> dict[str, Any]:
+        """Mutes a thread's notifications (IGDInboxInfoMuteToggleOffMsysMutation): `mute_seconds` -1 for always,
+        0 to unmute, or 3600/28800/86400. Answers the thread's `is_muted` and `mute_until`."""
+        result = self.direct_graphql(
+            "IGDInboxInfoMuteToggleOffMsysMutation",
+            f"/direct/t/{urllib.parse.quote(thread_fbid)}/",
+            "xig_direct_mute_thread_with_fbid",
+            {"mute_seconds": seconds, "offline_threading_id": offline_threading_id(), "thread_fbid": thread_fbid},
+        )
+        if not (result.get("data") or {}).get("xig_direct_mute_thread_with_fbid"):
+            raise SystemExit(f"mute was not applied: {json.dumps(result)[:500]}")
+        return result
+
+    def direct_message_state(self, thread_fbid: str, message_id: str) -> dict[str, Any]:
+        """One of the newest 20 messages' edit state, without its text: whether it is still there, how many edits it
+        has, and the thread's mute state from the inbox."""
+        thread = self.direct_thread_info(thread_fbid)
+        node = next((e["node"] for e in thread["slide_messages"]["edges"] if message_id in (e["node"].get("message_id"), e["node"].get("id"))), None)
+        if node is None:
+            return {"present": False}
+        return {
+            "present": True,
+            "content_type": node.get("content_type"),
+            "edits": len(node.get("slide_edit_history") or []),
+            "edit_history_fields": sorted({key for edit in node.get("slide_edit_history") or [] for key in edit}),
+            "content_typename": (node.get("content") or {}).get("__typename"),
+        }
 
     def direct_unsend(self, thread_fbid: str, message_id: str) -> dict[str, Any]:
         """Unsends one of the viewer's messages (IGDMessageUnsendDialogOffMsysMutation, loaded on demand with
@@ -1983,6 +2096,28 @@ def build_parser() -> argparse.ArgumentParser:
     story_viewers = subparsers.add_parser("story-viewers", help="Who viewed one of your stories (list_reel_media_viewer), by the story's numeric media pk. Prints counts and fields, not names.")
     story_viewers.add_argument("media_id", help="The story's numeric media pk (the part before '_').")
     story_viewers.add_argument("--max-id", help="next_max_id from the previous page.")
+    direct_edit = subparsers.add_parser("direct-edit", help="Edit one of your text messages (IGDirectEditMessageMutation), within 15 minutes of sending.")
+    direct_edit.add_argument("thread_fbid")
+    direct_edit.add_argument("message_id", help="mid.$...")
+    direct_edit.add_argument("text")
+    direct_edit.add_argument("--expect-participant", required=True, help="Only edit when the thread matches this name.")
+    direct_mute = subparsers.add_parser("direct-mute", help="Mute or unmute a thread (IGDInboxInfoMuteToggleOffMsysMutation).")
+    direct_mute.add_argument("thread_fbid")
+    direct_mute.add_argument("--seconds", type=int, default=-1, help="-1 mutes until unmuted, 0 unmutes.")
+    direct_mute.add_argument("--expect-participant", required=True, help="Only change a thread that matches this name.")
+    direct_media = subparsers.add_parser("direct-send-media", help="Send a photo or video (rupload messenger_image/messenger_video + IGDirectMediaSendMutation). Sends a real DM.")
+    direct_media.add_argument("thread_fbid")
+    direct_media.add_argument("--file", required=True, help="JPEG, PNG, MP4 or MOV.")
+    direct_media.add_argument("--kind", choices=["image", "video"], required=True)
+    direct_media.add_argument("--reply-to", help="Message id (mid.$...) to reply to.")
+    direct_media.add_argument("--expect-participant", required=True, help="Only send when the thread matches this name.")
+    direct_state = subparsers.add_parser("direct-message-state", help="Whether a message is still there and how many edits it has (no text).")
+    direct_state.add_argument("thread_fbid")
+    direct_state.add_argument("message_id")
+    direct_bundles = subparsers.add_parser("direct-bundles", help="Save a thread page's scripts (and bootloaded modules') to a directory for offline searching.")
+    direct_bundles.add_argument("thread_fbid")
+    direct_bundles.add_argument("--dir", default="logs/instagram-direct-bundles")
+    direct_bundles.add_argument("--module", action="append", default=[], help="A module to bootload too, such as IGDMessageUnsendDialogOffMsys.react.")
     direct_unsend = subparsers.add_parser("direct-unsend", help="Unsend one of your messages (IGDMessageUnsendDialogOffMsysMutation).")
     direct_unsend.add_argument("thread_fbid")
     direct_unsend.add_argument("message_id", help="mid.$...")
@@ -2195,6 +2330,19 @@ def main() -> None:
         result = client.direct_send_voice(args.thread_fbid, args.file, args.duration, levels)
     elif args.command == "direct-live":
         result = client.direct_live(args.seconds, args.doc_id)
+    elif args.command == "direct-edit":
+        client.guard_participant(client.direct_thread_info(args.thread_fbid), args.expect_participant)
+        result = client.direct_edit(args.thread_fbid, args.message_id, args.text)
+    elif args.command == "direct-mute":
+        client.guard_participant(client.direct_thread_info(args.thread_fbid), args.expect_participant)
+        result = client.direct_mute(args.thread_fbid, args.seconds)
+    elif args.command == "direct-send-media":
+        client.guard_participant(client.direct_thread_info(args.thread_fbid), args.expect_participant)
+        result = client.direct_send_media(args.thread_fbid, args.file, args.kind, args.reply_to)
+    elif args.command == "direct-message-state":
+        result = client.direct_message_state(args.thread_fbid, args.message_id)
+    elif args.command == "direct-bundles":
+        result = client.direct_bundles(args.thread_fbid, args.dir, args.module)
     elif args.command == "direct-unsend":
         client.guard_participant(client.direct_thread_info(args.thread_fbid), args.expect_participant)
         result = client.direct_unsend(args.thread_fbid, args.message_id)
