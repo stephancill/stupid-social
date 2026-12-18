@@ -62,8 +62,47 @@ public struct XChatEvent: Sendable {
         detail.structure(7)?.list(1).compactMap { if case let .binary(data) = $0 { String(data: data, encoding: .utf8) } else { nil } } ?? []
     }
 
+    /// `MessageDeleteEvent` field 2: DELETE_FOR_SELF 1 (only the sender's devices get it), DELETE_FOR_ALL 2.
+    var deletesForSelf: Bool {
+        detail.structure(7)?.int(2) == 1
+    }
+
     var readUntil: Int64? {
         detail.structure(12)?.string(1).flatMap { Int64($0) }
+    }
+}
+
+/// Someone typing in a conversation: a `MessageTypingEvent` (event detail 6) the socket relays with no sequence id.
+public struct XChatTyping: Sendable {
+    let conversationId: String
+    let senderId: String
+
+    /// `nil` for any other socket event.
+    init?(_ event: ThriftStruct) {
+        guard event.structure(7)?.structure(6) != nil, let senderId = event.string(3), let conversationId = event.string(4) else { return nil }
+        self.senderId = senderId
+        self.conversationId = conversationId
+    }
+}
+
+/// @-mentions in message text, as X's web client marks them: every @handle in the text, member or not (twitter-
+/// text's `extractMentionsWithIndices`), as a `RichTextEntity {1 start, 2 end (exclusive), 3 RichTextContent
+/// {3 MentionRichTextContent {}}}` in UTF-16 offsets. The mention names no user id.
+enum XChatMentions {
+    private static let pattern = try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_@＠])[@＠][A-Za-z0-9_]{1,15}(?![A-Za-z0-9_@＠])")
+
+    static func ranges(in text: String) -> [NSRange] {
+        pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
+    }
+
+    static func entities(in text: String) -> [ThriftStruct] {
+        ranges(in: text).map { range in
+            ThriftStruct([
+                1: .i32(Int32(range.location)),
+                2: .i32(Int32(range.location + range.length)),
+                3: .structure(ThriftStruct([3: .structure(ThriftStruct())])),
+            ])
+        }
     }
 }
 
@@ -147,6 +186,8 @@ public struct XChatMessageContents: Equatable, Sendable {
     let text: String?
     let reply: Reply?
     let attachments: [Attachment]
+    /// The text's @-mentions as UTF-16 ranges (`RichTextEntity`s with mention content).
+    var mentions: [NSRange] = []
     /// Forwarded from another conversation (`forwarded_message`).
     var isForwarded = false
     /// A forward's text (`ForwardedMessage {1 text, 2 entities}`); its own text is left out (observed 2026-11-07).
@@ -160,6 +201,10 @@ public struct XChatMessageContents: Equatable, Sendable {
 
     init(_ message: ThriftStruct) {
         text = message.string(1)
+        mentions = message.structures(2).compactMap { entity in
+            guard entity.structure(3)?.structure(3) != nil, let start = entity.int(1), let end = entity.int(2), end > start else { return nil }
+            return NSRange(location: Int(start), length: Int(end - start))
+        }
         isForwarded = message.structure(6) != nil
         forwardedText = message.structure(6)?.string(1)
         reply = message.structure(4).map { Reply(sequenceId: $0.string(6), senderId: $0.int(1).map(String.init), senderName: $0.string(5), text: $0.string(2)) }
@@ -255,6 +300,7 @@ public actor XChatClient: ChatListProvider {
         case unmute = "UnmuteConversationMutation"
         case archive = "ArchiveConversationMutation"
         case unarchive = "UnarchiveConversationMutation"
+        case deleteMessages = "DeleteMessageMutation"
 
         var queryId: String {
             switch self {
@@ -272,6 +318,7 @@ public actor XChatClient: ChatListProvider {
             case .unmute: "UCN8vZu2Mui2iDY0MSYfLA"
             case .archive: "gej8xsEgeXQlYu4Oydkpfg"
             case .unarchive: "JIPT6zWrta18X6OEgl5Xhw"
+            case .deleteMessages: "4gsDQKEmYkOtvsSIpHXdQA"
             }
         }
     }
@@ -280,6 +327,8 @@ public actor XChatClient: ChatListProvider {
     private static let signatureVersion = "7"
     /// `MessageSentFrom.ConversationScreenComposer`, as X's own composer sends.
     private static let sentFromComposer: Int32 = 1
+    /// `MessageTypingEvent.activity_type` TYPING; RECORDING_VOICE_MESSAGE is 2.
+    private static let activityTyping: Int32 = 1
     /// `MESSAGE_FORWARD_SHEET`.
     private static let sentFromForwardSheet: Int32 = 5
     /// dm-core's `SegmentSizesDecider` on a poor or unknown connection.
@@ -638,23 +687,25 @@ public actor XChatClient: ChatListProvider {
 
     // MARK: Sending
 
-    /// Sends a message with text, a file or both, optionally as a reply, and returns the event X stored. A file
-    /// is uploaded first under the message's id (probe `send-media`).
-    func sendMessage(_ text: String, media: XChatOutgoingMedia?, replyTo: XChatReplyTarget?, conversationId: String, token: String?) async throws -> XChatEvent {
+    /// Sends a message with text, files (up to `xchat_max_attachments_per_message`, 10) or both, optionally as a
+    /// reply, and returns the event X stored. Files are uploaded first, in order, under the message's id (probe
+    /// `send-media`); franking covers their hashes in that order.
+    func sendMessage(_ text: String, media: [XChatOutgoingMedia], replyTo: XChatReplyTarget?, conversationId: String, token: String?) async throws -> XChatEvent {
         let messageId = UUID().uuidString.lowercased()
         var message = ThriftStruct()
-        // X's composer leaves the text out of a message that is only a file.
-        if !text.isEmpty || media == nil {
+        // X's composer leaves the text out of a message that is only files.
+        if !text.isEmpty || media.isEmpty {
             message[1] = .string(text)
         }
-        message[2] = .structs([])
-        message[3] = .structs([])
+        message[2] = .structs(XChatMentions.entities(in: text))
+        var attachments: [ThriftStruct] = []
         var mediaHashes: [Data] = []
-        if let media {
-            let attachment = try await upload(media, messageId: messageId, conversationId: conversationId)
-            message[3] = .structs([ThriftStruct([1: .structure(attachment)])])
-            mediaHashes = attachment.data(11).map { [$0] } ?? []
+        for item in media {
+            let attachment = try await upload(item, messageId: messageId, conversationId: conversationId)
+            attachments.append(ThriftStruct([1: .structure(attachment)]))
+            mediaHashes += attachment.data(11).map { [$0] } ?? []
         }
+        message[3] = .structs(attachments)
         if let replyTo {
             message[4] = try .structure(replyPreview(replyTo))
         }
@@ -706,13 +757,13 @@ public actor XChatClient: ChatListProvider {
         return preview
     }
 
-    /// A `MessageEdit` as X's web client builds it: the target's sequence id, the new text, entities (none, as
-    /// the app sends none) and the target's client message id (probe `edit-message`).
+    /// A `MessageEdit` as X's web client builds it: the target's sequence id, the new text, its mention entities
+    /// and the target's client message id (probe `edit-message`).
     func sendEdit(_ text: String, of sequenceId: String, messageId: String?, conversationId: String, token: String?) async throws -> XChatEvent {
         var edit = ThriftStruct()
         edit[1] = .string(sequenceId)
         edit[2] = .string(text)
-        edit[3] = .structs([])
+        edit[3] = .structs(XChatMentions.entities(in: text))
         edit[4] = messageId.map(ThriftValue.string)
         return try await send(entry: [4: .structure(edit)], conversationId: conversationId, token: token)
     }
@@ -805,6 +856,71 @@ public actor XChatClient: ChatListProvider {
         if let code = result?["error_code"] as? String {
             throw SourceError.serviceError("X didn't mark the chat read (\(code)).")
         }
+    }
+
+    /// Deletes messages as X's web client does (probe `delete-messages`, observed 2026-11-07 and 2026-12-18):
+    /// `DeleteMessageMutation` with an action signature over a `MessageEventDetail {7 MessageDeleteEvent {1 sequence
+    /// ids, 2 action}}`. Sending that event through SendMessageEventMutation answers InvalidRequest. X answers
+    /// without the delete event; it arrives on the socket and in the next page.
+    func deleteMessages(_ sequenceIds: [String], forEveryone: Bool, conversationId: String) async throws {
+        let keys = try xChatKeys()
+        let messageId = UUID().uuidString.lowercased()
+        let action: Int32 = forEveryone ? 2 : 1
+        let payload = (["MessageDeleteEvent", messageId, keys.userId, conversationId, String(action)] + sequenceIds).joined(separator: ",")
+        var delete = ThriftStruct()
+        delete[1] = .list(elementType: 11, sequenceIds.map(ThriftValue.string))
+        delete[2] = .i32(action)
+        let detail = ThriftStruct([7: .structure(delete)])
+        let signatureInput: [String: Any] = try [
+            "message_id": messageId,
+            "encoded_message_event_detail": ThriftCoder.encode(detail).base64EncodedString(),
+            "message_event_signature": signatureVariables(payload, keys: keys),
+        ]
+        let result = try await mutation(.deleteMessages, variables: [
+            "sequence_ids": sequenceIds,
+            "conversation_id": conversationId,
+            "delete_message_action": forEveryone ? "DeleteForAll" : "DeleteForSelf",
+            "action_signatures": [signatureInput],
+        ])["xchat_delete_messages"] as? [String: Any]
+        if let code = result?["error_code"] as? String {
+            throw SourceError.serviceError("X didn't delete the message (\(code)).")
+        }
+    }
+
+    /// A signed `MessageTypingEvent` (detail 6) in a socket `Message {1 MessageEvent}`, as X's web client sends
+    /// while the user types (probe `typing`, observed 2026-12-18). Only read, unread, pin and unpin events go
+    /// through SendMessageEventMutation, which answers InvalidRequest for this one. Its signature payload is
+    /// key=value pairs, unlike other events'.
+    func typingFrame(conversationId: String) throws -> Data {
+        let keys = try xChatKeys()
+        let messageId = UUID().uuidString.lowercased()
+        let now = String(Int64(Date().timeIntervalSince1970 * 1000))
+        let payload = [
+            "MessageTypingEvent", "sender_id=\(keys.userId)", "conversation_id=\(conversationId)", "activity_type=TYPING",
+            "created_at_msec=\(now)", "message_id=\(messageId)",
+        ].joined(separator: ",")
+        var typing = ThriftStruct()
+        typing[1] = .string(conversationId)
+        typing[2] = .i32(Self.activityTyping)
+        typing[4] = .string(now)
+        var event = ThriftStruct()
+        event[2] = .string(messageId)
+        event[3] = .string(keys.userId)
+        event[4] = .string(conversationId)
+        event[6] = .string(now)
+        event[7] = .structure(ThriftStruct([6: .structure(typing)]))
+        event[9] = try .structure(signature(payload, keys: keys))
+        return ThriftCoder.encode(ThriftStruct([1: .structure(event)]))
+    }
+
+    /// A signature as GraphQL input (`XChatMessageEventSignatureInput`).
+    private func signatureVariables(_ payload: String, keys: XChatKeys) throws -> [String: Any] {
+        try [
+            "signature": XChatCrypto.sign(payload, signingPrivateKey: keys.signingPrivateKey).unpaddedBase64,
+            "public_key_version": keys.version,
+            "signature_version": Self.signatureVersion,
+            "signing_public_key": keys.signingPublicKey,
+        ]
     }
 
     private func signature(_ payload: String, keys: XChatKeys) throws -> ThriftStruct {
