@@ -415,17 +415,22 @@ public struct ApronEmbed: Codable, Hashable, Sendable {
     }
 }
 
-/// The OpenGraph properties clients use (§4.8.1).
+/// The OpenGraph properties clients use (§4.8.1). `image` is a preview to show; `video` and `audio` are what a
+/// player loads, such as a finished video or audio upload (§4.8.4).
 public struct ApronOpenGraph: Codable, Hashable, Sendable {
     public let title: String?
     public let description: String?
     public let image: ApronOpenGraphMedia?
+    public let video: ApronOpenGraphMedia?
+    public let audio: ApronOpenGraphMedia?
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         title = try? container.decodeIfPresent(String.self, forKey: .title)
         description = try? container.decodeIfPresent(String.self, forKey: .description)
         image = try? container.decodeIfPresent(ApronOpenGraphMedia.self, forKey: .image)
+        video = try? container.decodeIfPresent(ApronOpenGraphMedia.self, forKey: .video)
+        audio = try? container.decodeIfPresent(ApronOpenGraphMedia.self, forKey: .audio)
     }
 }
 
@@ -439,7 +444,9 @@ public struct ApronOpenGraphMedia: Codable, Hashable, Sendable {
 /// The `ext` fields this app reads. Servers define `ext` freely (§4.12), so decoding never fails.
 public struct ApronServerExt: Decodable, Equatable, Sendable {
     public let mediaOrigins: [URL]
-    public let uploadLimits: [String: Int]
+    /// `ext.media.upload`: MIME pattern (`image/png`, `image/*`, `*/*`) → its `max_bytes`, `nil` for no limit;
+    /// `nil` when the server lists none, and takes any type without limits.
+    public let uploadTypes: [String: Int?]?
     /// The demo server's `ext.settings.read_cursors: false` says it keeps no read cursors.
     public let readCursorsDisabled: Bool
     /// `ext.emoji.catalog_url` (EXTENSIONS.md `ext:emoji`); use it only while the server lists `ext:emoji`.
@@ -496,9 +503,38 @@ public struct ApronServerExt: Decodable, Equatable, Sendable {
         let emoji = try? container?.decodeIfPresent(Emoji.self, forKey: .emoji)
         emojiCatalogURL = ApronEmojiCatalog.catalogURL(emoji?.catalogURL)
         mediaOrigins = (media?.origins ?? []).compactMap(URL.init(string:))
-        uploadLimits = (media?.upload ?? [:]).compactMapValues(\.maxBytes)
+        uploadTypes = media?.upload.map { upload in
+            Dictionary(upload.map { ($0.key.lowercased(), $0.value.maxBytes) }, uniquingKeysWith: { first, _ in first })
+        }
         let authExternal = try? container?.decodeIfPresent(AuthExternal.self, forKey: .authExternal)
         externalSignInOptions = authExternal?.options ?? []
+    }
+}
+
+public extension ApronServerExt {
+    /// Why the server would refuse an upload of this type and size, or `nil` when it takes it: a file takes only
+    /// the limits of its most specific pattern, and a server that lists patterns takes only the types they match
+    /// (EXTENSIONS.md `ext:media`).
+    func uploadRefusal(mimeType: String, size: Int, filename: String) -> String? {
+        guard let uploadTypes else { return nil }
+        let type = mimeType.lowercased()
+        let family = type.split(separator: "/").first.map { "\($0)/*" } ?? type
+        guard let limit = uploadTypes[type] ?? uploadTypes[family] ?? uploadTypes["*/*"] else {
+            return "This server doesn’t take \(Self.kindName(type))."
+        }
+        if let limit, size > limit {
+            return "\(filename) is larger than this server’s \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)) limit."
+        }
+        return nil
+    }
+
+    private static func kindName(_ type: String) -> String {
+        switch type.split(separator: "/").first {
+        case "image": "this kind of image"
+        case "video": "videos"
+        case "audio": "audio"
+        default: "this kind of file"
+        }
     }
 }
 

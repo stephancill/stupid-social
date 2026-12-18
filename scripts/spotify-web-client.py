@@ -1227,6 +1227,28 @@ def speechless_mark_seen_request(chat_id: str) -> bytes:
     return pb_message_field(1, node_request)
 
 
+def speechless_react_request(message_id: str, emoji: str) -> bytes:
+    """ClientNodeRequest{node_request: [NodeRequest{message_request: MessageRequest{add_activity: AddActivity{
+    parent_node_path_id: <message node path id>, request: ActivityRequest{emoji_reaction: {emoji_utf8}}}}}]}.
+
+    Reconstructed from the Android app's classes; not yet validated live (no chat approved for test reactions).
+    Removing a reaction would be `delete_activity` (MessageRequest field 5), whose fields are still unknown.
+    """
+    activity = pb_message_field(4, pb_string_field(1, emoji))
+    add_activity = pb_string_field(1, message_id) + pb_message_field(2, activity)
+    return pb_message_field(1, pb_message_field(2, pb_message_field(4, add_activity)))
+
+
+def speechless_delete_request(message_id: str, for_all: bool) -> bytes:
+    """ClientNodeRequest{node_request: [NodeRequest{message_request: MessageRequest{delete_contribution:
+    DeleteContribution{node_path_id: <message node path id>, delete_for_all}}}]}.
+
+    Reconstructed from the Android app's classes; not yet validated live (no chat approved for test sends).
+    """
+    delete = pb_string_field(1, message_id) + (pb_varint_field(2, 1) if for_all else b"")
+    return pb_message_field(1, pb_message_field(2, pb_message_field(3, delete)))
+
+
 def speechless_dry_run(request: bytes) -> dict[str, Any]:
     return {
         "status": "dry-run",
@@ -1350,6 +1372,14 @@ def build_parser() -> argparse.ArgumentParser:
     chat_seen = subparsers.add_parser("chat-seen", help="Mark a Spotify Messages chat as seen (ack USER_SEEN via speechless submit/request). Mutates read state unless --dry-run.")
     chat_seen.add_argument("chat_id", help="Chat ID or spotify:chat URI.")
     chat_seen.add_argument("--dry-run", action="store_true", help="Print the encoded request without sending it.")
+    chat_react = subparsers.add_parser("chat-react", help="React to a Spotify Messages message (speechless add_activity emoji_reaction). Unvalidated; mutates unless --dry-run.")
+    chat_react.add_argument("message_id", help="The message's node_path_id.")
+    chat_react.add_argument("emoji", help="The emoji.")
+    chat_react.add_argument("--dry-run", action="store_true", help="Print the encoded request without sending it.")
+    chat_delete = subparsers.add_parser("chat-delete", help="Delete your Spotify Messages message (speechless delete_contribution). Unvalidated; mutates unless --dry-run.")
+    chat_delete.add_argument("message_id", help="The message's node_path_id.")
+    chat_delete.add_argument("--for-all", action="store_true", help="Set delete_for_all.")
+    chat_delete.add_argument("--dry-run", action="store_true", help="Print the encoded request without sending it.")
 
     track_metadata = subparsers.add_parser("track-metadata", help="Fetch track name, artists, album, year, duration and cover via spclient metadata/4/track.")
     track_metadata.add_argument("track", help="Bare track ID or spotify:track URI.")
@@ -1430,9 +1460,13 @@ def main() -> None:
         result = client.chats(args.limit)
     elif args.command == "chat":
         result = client.chat(args.chat_id, args.page_size, args.page_token)
-    elif args.command in {"chat-send", "chat-seen"}:
+    elif args.command in {"chat-send", "chat-seen", "chat-react", "chat-delete"}:
         if args.command == "chat-send":
             request = speechless_send_text_request(args.chat_id, args.text)
+        elif args.command == "chat-react":
+            request = speechless_react_request(args.message_id, args.emoji)
+        elif args.command == "chat-delete":
+            request = speechless_delete_request(args.message_id, args.for_all)
         else:
             request = speechless_mark_seen_request(args.chat_id)
         result = speechless_dry_run(request) if args.dry_run else client.chat_submit(request)

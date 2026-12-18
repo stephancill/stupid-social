@@ -464,24 +464,36 @@ def cmd_react(session: Session, args: argparse.Namespace) -> None:
 
 
 def cmd_upload(session: Session, args: argparse.Namespace) -> None:
-    """Posts a message with one `upload` embed, then PUTs the file to its write_url (§4.8.3)."""
+    """Posts a message with one `upload` embed per --file, in order, then PUTs each file to the write_url the
+    result lists for it (§4.8.3), and prints the snapshots that finish them: images get `og.image`, videos
+    `og.video`, audio `og.audio` (§4.8.4)."""
     authenticate(session, args)
-    path = Path(args.file)
+    paths = [Path(file) for file in args.file]
     params: dict[str, Any] = {
-        "body": {"text": args.text, "format": "markdown", "embeds": [{"kind": "upload", "title": path.name}]}
+        "body": {"text": args.text, "format": "markdown", "embeds": [{"kind": "upload", "title": path.name} for path in paths]}
     }
     if args.room:
         params["room_id"] = args.room
     result = session.request("message", params)
-    write_url = (result.get("embeds") or [{}])[0].get("write_url")
-    if not write_url:
-        raise SystemExit(f"no write_url in result: {result}")
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    request = urllib.request.Request(write_url, data=path.read_bytes(), method="PUT", headers={"Content-Type": mime})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        status = response.status
+    written = result.get("embeds") or []
+    if len(written) != len(paths) or not all(embed.get("write_url") for embed in written):
+        raise SystemExit(f"expected {len(paths)} write_urls in result: {redact(result)}")
+    statuses = []
+    for path, embed in zip(paths, written):
+        mime = args.mime or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        request = urllib.request.Request(embed["write_url"], data=path.read_bytes(), method="PUT", headers={"Content-Type": mime})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                statuses.append({"file": path.name, "type": mime, "put_status": response.status})
+        except urllib.error.HTTPError as error:
+            statuses.append({"file": path.name, "type": mime, "put_status": error.code, "reason": error.read().decode(errors="replace").strip()})
     session.drain(args.wait)
-    print_json({"message_id": result.get("message_id"), "put_status": status, "notifications": session.notifications})
+    finished = [
+        [{"title": embed.get("title"), "url": bool(embed.get("url")), "og": embed.get("og")} for embed in (n.get("params", {}).get("body") or {}).get("embeds", [])]
+        for n in session.notifications
+        if n.get("method") == "message" and n.get("params", {}).get("message_id") == result.get("message_id")
+    ]
+    print_json({"message_id": result.get("message_id"), "writes": statuses, "snapshots": finished})
 
 
 def cmd_typing(session: Session, args: argparse.Namespace) -> None:
@@ -1143,7 +1155,8 @@ def main() -> None:
     seed.add_argument("--random-seed", type=int, default=1)
     upload = add("upload", cmd_upload)
     upload.add_argument("--room")
-    upload.add_argument("--file", required=True)
+    upload.add_argument("--file", action="append", required=True, help="a file to attach (repeatable: one message, one embed each)")
+    upload.add_argument("--mime", help="Content-Type for every write, instead of guessing from the file name")
     upload.add_argument("--text", default="")
     typing = add("typing", cmd_typing)
     typing.add_argument("--room", required=True)

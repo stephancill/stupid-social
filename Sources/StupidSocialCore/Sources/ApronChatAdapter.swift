@@ -3,7 +3,7 @@ import Foundation
 /// One Apron room: loads recent history, applies live snapshots, posts messages and commands, and keeps the
 /// room's members, typing indications and read cursor.
 @MainActor
-public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditing, ChatDeleting, ChatReactionSending, ChatUnseenReactions, ChatLiveUpdating, ChatReferenceResolving, ChatWindowing, ChatTyping, ChatMentioning, ChatCustomEmojis, ChatCommanding, ChatLinking, ChatReadReceipts {
+public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditing, ChatDeleting, ChatReactionSending, ChatUnseenReactions, ChatLiveUpdating, ChatReferenceResolving, ChatWindowing, ChatTyping, ChatMentioning, ChatCustomEmojis, ChatCommanding, ChatLinking, ChatReadReceipts, ChatMuting, ChatAlbumSending, ChatVideoSending, ChatAudioPreviewing {
     public let network = ChatNetwork.apron
     public let canReply = true
     public let pollInterval: Duration? = nil
@@ -1059,13 +1059,16 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         _ = try await session.connection.post(method: "command", roomId: roomId, body: ApronMessageBody(text: text), replyTo: replyToId)
     }
 
-    /// Posts the message; an attachment is broadcast as a pending upload and then written, and the chat keeps
-    /// showing the picked image meanwhile. An upload that fails after its message posted is reported, since the
-    /// message itself was sent.
+    /// Posts the message; each attachment is an `upload` embed, broadcast pending and then written, in order,
+    /// and the chat keeps showing the picked files meanwhile. An upload that fails after its message posted is
+    /// reported, since the message itself was sent. A recording goes as an audio upload, as apron-web sends voice
+    /// clips.
     public func send(_ message: ChatOutgoing) async throws -> String? {
         guard let session else { throw SourceError.serviceError("Not connected to the server.") }
-        if let attachment = message.attachment, let limit = session.server.ext?.uploadLimits[attachment.mimeType], attachment.data.count > limit {
-            throw SourceError.serviceError("\(attachment.filename) is larger than this server's \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)) limit.")
+        for attachment in message.attachments {
+            if let refusal = session.server.ext?.uploadRefusal(mimeType: attachment.mimeType, size: attachment.data.count, filename: attachment.filename) {
+                throw SourceError.serviceError(refusal)
+            }
         }
         // Apron messages are Markdown.
         let markdown = message.markdownText()
@@ -1085,21 +1088,46 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
                 text: bodyText,
                 format: "markdown",
                 mentions: mentions.isEmpty ? nil : mentions,
-                embeds: message.attachment.map { [.upload(title: $0.filename)] },
+                embeds: message.attachments.isEmpty ? nil : message.attachments.map { .upload(title: $0.filename) },
             ),
             replyTo: message.replyToId,
         )
-        if let attachment = message.attachment {
+        if !message.attachments.isEmpty {
             do {
-                guard let writeURL = result.embeds?.first?.writeUrl.flatMap(URL.init(string:)) else {
-                    throw SourceError.serviceError("The server did not accept the attachment.")
+                // The result lists the write URLs in request order (§4.8.3).
+                let writeURLs = (result.embeds ?? []).compactMap { $0.writeUrl.flatMap(URL.init(string:)) }
+                guard writeURLs.count == message.attachments.count else {
+                    throw SourceError.serviceError("The server did not accept the attachments.")
                 }
-                try await ApronUploader.put(data: attachment.data, mimeType: attachment.mimeType, to: writeURL)
+                for (attachment, writeURL) in zip(message.attachments, writeURLs) {
+                    try await ApronUploader.put(data: attachment.data, mimeType: attachment.mimeType, to: writeURL)
+                }
             } catch {
                 onError?(error)
             }
         }
         return result.messageId
+    }
+
+    // MARK: Muting
+
+    /// A room `mute` (§4.5.3), the same as the None notification level; a direct chat without a room yet has
+    /// nothing to mute. Before connecting, the server might take it.
+    public var canMute: Bool {
+        directUser == nil && session?.server.has("status") ?? true
+    }
+
+    public func setMuted(_ muted: Bool) async throws {
+        guard let session else { throw SourceError.serviceError("Not connected to the server.") }
+        try await session.connection.setRoomMuted(roomId: roomId, muted: muted)
+        updateNotifications()
+    }
+
+    // MARK: Audio
+
+    /// An audio upload plays from its file (`og.audio`), which `previewId` is.
+    public func audioPreviewURL(for previewId: String) async -> URL? {
+        allowedMediaURL(previewId)
     }
 
     // MARK: Editing
@@ -1520,10 +1548,20 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         )
     }
 
-    /// Image previews come only from allowed media origins; everything else renders as a card (§3.5.2, §4.8).
+    /// Media comes only from allowed media origins; everything else renders as a card (§3.5.2, §4.8). A finished
+    /// upload plays its video or audio (§4.8.4): audio as a voice message, since that is how apron-web sends a
+    /// recording and plays any audio file.
     private func chatEmbed(_ embed: ApronEmbed) -> ChatEmbed {
         let link = embed.url.flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme) ? $0 : nil }
-        if let image = embed.og?.image, let imageURL = allowedMediaURL(image.url) {
+        let posterURL = allowedMediaURL(embed.og?.image?.url)
+        if embed.kind == "upload", let video = embed.og?.video, let videoURL = allowedMediaURL(video.url) {
+            let aspectRatio = video.aspectRatio ?? (posterURL == nil ? nil : embed.og?.image?.aspectRatio)
+            return .video(url: videoURL, posterURL: posterURL, aspectRatio: aspectRatio, duration: nil, isGIF: false)
+        }
+        if embed.kind == "upload", let audio = embed.og?.audio, let audioURL = allowedMediaURL(audio.url) {
+            return .voice(previewId: audioURL.absoluteString, duration: nil, waveform: [])
+        }
+        if let image = embed.og?.image, let imageURL = posterURL {
             let preview = ChatEmbed.image(url: imageURL, aspectRatio: image.aspectRatio, alt: image.alt ?? embed.title, link: nil, opensViewer: true)
             guard embed.kind != "upload" else { return preview }
             // A link preview shows its title with the image, which opens in the viewer; the title opens the page.
