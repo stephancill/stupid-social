@@ -486,13 +486,23 @@ public extension WhatsAppProto {
             static let viewOnceV2Extension = 59
             static let pollCreationV2 = 60
             static let pollCreationV3 = 64
+            static let templateButtonReply = 29
+            static let list = 36
+            static let listResponse = 39
+            static let callLog = 69
+            static let historyNotice = 102
+            static let album = 83
+            static let associatedChild = 91
+            static let pollCreationV5 = 111
+            static let pollCreationV6 = 119
 
             /// `FutureProofMessage` wrappers whose `message` is the content (whatsmeow UnwrapRaw).
-            static let wrappers = [ephemeral, viewOnce, viewOnceV2, viewOnceV2Extension, documentWithCaption, edited]
+            static let wrappers = [ephemeral, viewOnce, viewOnceV2, viewOnceV2Extension, documentWithCaption, edited, associatedChild]
             static let modelled = Set(wrappers + [
                 conversation, senderKeyDistribution, image, contact, location, extendedText, document, audio, video,
                 protocolMessage, contactsArray, liveLocation, sticker, deviceSent, messageContextInfo, reaction,
-                pollCreation, pollCreationV2, pollCreationV3, template, buttons, interactive,
+                pollCreation, pollCreationV2, pollCreationV3, pollCreationV5, pollCreationV6, template, buttons, interactive, callLog, album,
+                templateButtonReply, list, listResponse, historyNotice,
             ])
         }
 
@@ -512,6 +522,23 @@ public extension WhatsAppProto {
                 }
             }
             return nil
+        }
+
+        /// A call, as WhatsApp records it in the chat.
+        public var callLog: CallLogMessage? {
+            proto.message(Field.callLog).map(CallLogMessage.init)
+        }
+
+        /// The header WhatsApp sends ahead of an album's photos and videos, which come as messages of their own
+        /// (`associatedChildMessage`); WhatsApp shows nothing for it.
+        public var isAlbumHeader: Bool {
+            proto.message(Field.album) != nil
+        }
+
+        /// WhatsApp's note that a group shared recent history with a new member (`messageHistoryNotice`); the
+        /// app shows nothing for it.
+        public var isHistoryNotice: Bool {
+            proto.message(Field.historyNotice) != nil
         }
 
         public var reaction: ReactionMessage? {
@@ -550,7 +577,7 @@ public extension WhatsAppProto {
         }
 
         public var poll: PollCreationMessage? {
-            [Field.pollCreation, Field.pollCreationV2, Field.pollCreationV3].lazy.compactMap { proto.message($0) }.first.map(PollCreationMessage.init)
+            [Field.pollCreation, Field.pollCreationV2, Field.pollCreationV3, Field.pollCreationV5, Field.pollCreationV6].lazy.compactMap { proto.message($0) }.first.map(PollCreationMessage.init)
         }
 
         /// A business's template, buttons or interactive message.
@@ -561,7 +588,21 @@ public extension WhatsAppProto {
             if let buttons = proto.message(Field.buttons) {
                 return BusinessMessage(buttons: buttons)
             }
+            if let list = proto.message(Field.list) {
+                return BusinessMessage(list: list)
+            }
             return proto.message(Field.interactive).map(BusinessMessage.init(interactive:))
+        }
+
+        /// The option a person picked in reply to a business: a template button (`selectedDisplayText`) or a
+        /// list row (`title`, then `description`).
+        public var replyText: String? {
+            if let reply = proto.message(Field.templateButtonReply) {
+                return reply.string(2)
+            }
+            guard let reply = proto.message(Field.listResponse) else { return nil }
+            let parts = [reply.string(1), reply.string(5)].compactMap(\.self).filter { !$0.isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
 
         /// The message inside the first `FutureProofMessage` wrapper (ephemeral, view once, document with
@@ -917,6 +958,24 @@ public extension WhatsAppProto {
         }
     }
 
+    /// waE2E `CallLogMessage`: a voice or video call and how it ended.
+    struct CallLogMessage: WhatsAppProtoDecodable, Equatable {
+        /// `CallLogMessage.CallOutcome`.
+        public enum Outcome: UInt64, Sendable {
+            case connected = 0, missed, failed, rejected, acceptedElsewhere, ongoing, silencedByDND, silencedUnknownCaller
+        }
+
+        public var isVideo: Bool
+        public var outcome: Outcome?
+        public var durationSeconds: Int64?
+
+        public init(proto: ProtoMessage) {
+            isVideo = proto.bool(1) ?? false
+            outcome = proto.uint64(2).flatMap(Outcome.init)
+            durationSeconds = proto.int64(3)
+        }
+    }
+
     /// waE2E `PollCreationMessage` (any version).
     struct PollCreationMessage: WhatsAppProtoDecodable, Equatable {
         public var name: String?
@@ -964,6 +1023,17 @@ public extension WhatsAppProto {
                 self.init(hydrated: hydrated)
             } else {
                 self.init(interactive: template.message(5) ?? ProtoMessage())
+            }
+        }
+
+        /// `ListMessage`: title 1, description 2, the button that opens the list 3 and footer 7. The list's rows
+        /// aren't shown; its button answers the business, which the app doesn't send.
+        init(list: ProtoMessage) {
+            title = list.string(1)
+            body = list.string(2)
+            footer = list.string(7)
+            if let buttonText = list.string(3), !buttonText.isEmpty {
+                buttons = [Button(title: buttonText, action: .reply)]
             }
         }
 

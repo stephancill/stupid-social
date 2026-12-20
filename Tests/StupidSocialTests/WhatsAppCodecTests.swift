@@ -380,6 +380,82 @@ final class WhatsAppCodecTests: XCTestCase {
         XCTAssertNotNil(unknown.messageContextInfo)
     }
 
+    /// Types seen as "Unsupported message" in a real account's history (field numbers from whatsmeow's E2E proto).
+    func testAlbumsCallsAndNewerPollsDecode() {
+        var image = ProtoMessage()
+        image.set(1, "https://mmg.whatsapp.net/x")
+        var child = ProtoMessage()
+        child.set(P.Message.Field.image, image)
+        var futureProof = ProtoMessage()
+        futureProof.set(1, child)
+        var albumItem = ProtoMessage()
+        albumItem.set(P.Message.Field.associatedChild, futureProof)
+        let item = P.Message(proto: albumItem).unwrapped
+        XCTAssertEqual(item.media?.kind, .image)
+        XCTAssertEqual(WhatsAppClient.label(of: item), "Photo")
+
+        var album = ProtoMessage()
+        album.set(2, UInt32(3))
+        var header = ProtoMessage()
+        header.set(P.Message.Field.album, album)
+        let albumHeader = P.Message(proto: header)
+        XCTAssertTrue(albumHeader.isAlbumHeader)
+        XCTAssertNil(WhatsAppClient.label(of: albumHeader))
+        XCTAssertEqual(albumHeader.unknownFieldNumbers, [])
+
+        func call(video: Bool, outcome: UInt64, seconds: Int64?) -> String? {
+            var log = ProtoMessage()
+            log.set(1, video)
+            log.set(2, outcome)
+            if let seconds { log.set(3, seconds) }
+            var message = ProtoMessage()
+            message.set(P.Message.Field.callLog, log)
+            return WhatsAppClient.label(of: P.Message(proto: message))
+        }
+        XCTAssertEqual(call(video: false, outcome: 1, seconds: nil), "Missed voice call")
+        XCTAssertEqual(call(video: true, outcome: 0, seconds: 185), "Video call, 3:05")
+        XCTAssertEqual(call(video: false, outcome: 3, seconds: nil), "Declined voice call")
+        XCTAssertEqual(call(video: false, outcome: 0, seconds: 0), "Voice call")
+
+        var poll = ProtoMessage()
+        poll.set(2, "Dinner?")
+        var pollMessage = ProtoMessage()
+        pollMessage.set(P.Message.Field.pollCreationV6, poll)
+        XCTAssertEqual(WhatsAppClient.label(of: P.Message(proto: pollMessage)), "Poll: Dinner?")
+
+        var list = ProtoMessage()
+        list.set(1, "Menu")
+        list.set(2, "Pick a time")
+        list.set(3, "View times")
+        list.set(7, "Reply STOP to opt out")
+        var listMessage = ProtoMessage()
+        listMessage.set(P.Message.Field.list, list)
+        let business = try XCTUnwrap(P.Message(proto: listMessage).business)
+        XCTAssertEqual(business.text, "Menu\n\nPick a time\n\nReply STOP to opt out")
+        XCTAssertEqual(business.buttons, [.init(title: "View times", action: .reply)])
+
+        var buttonReply = ProtoMessage()
+        buttonReply.set(1, "id-1")
+        buttonReply.set(2, "Yes, confirm")
+        var buttonReplyMessage = ProtoMessage()
+        buttonReplyMessage.set(P.Message.Field.templateButtonReply, buttonReply)
+        XCTAssertEqual(WhatsAppClient.text(of: P.Message(proto: buttonReplyMessage)), "Yes, confirm")
+
+        var listReply = ProtoMessage()
+        listReply.set(1, "10:00")
+        listReply.set(5, "Morning slot")
+        var listReplyMessage = ProtoMessage()
+        listReplyMessage.set(P.Message.Field.listResponse, listReply)
+        XCTAssertEqual(WhatsAppClient.text(of: P.Message(proto: listReplyMessage)), "10:00\nMorning slot")
+
+        var notice = ProtoMessage()
+        notice.set(P.Message.Field.historyNotice, ProtoMessage())
+        let historyNotice = P.Message(proto: notice)
+        XCTAssertTrue(historyNotice.isHistoryNotice)
+        XCTAssertNil(WhatsAppClient.text(of: historyNotice))
+        XCTAssertNil(WhatsAppClient.label(of: historyNotice))
+    }
+
     func testBusinessMessagesDecode() throws {
         let template = try XCTUnwrap(P.Message(data: Data(hex: Vectors.messageTemplate)).business)
         XCTAssertEqual(template.text, "Your documents are available.\n\nFooter")

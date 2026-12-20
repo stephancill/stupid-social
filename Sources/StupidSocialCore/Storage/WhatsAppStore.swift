@@ -30,9 +30,13 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
     public var forwardingScore: UInt32?
     /// JIDs the text mentions as `@<user>`.
     public var mentionedJIDs: [String]?
+    /// For a message shown as unsupported: the `Message` field numbers it carried that the app doesn't model, so a
+    /// later version that shows them can ask the phone for it again. Nil for supported messages and ones stored
+    /// before this was kept.
+    public var unsupportedFields: [Int]?
 
     public init(id: String, sender: String, isFromMe: Bool, timestamp: Date, text: String?, label: String?, quotedId: String? = nil, isDeleted: Bool = false, editedAt: Date? = nil, reactions: [String: String] = [:], media: WhatsAppMedia? = nil, quotedSender: String? = nil, buttons: [WhatsAppButton]? = nil,
-                quotedText: String? = nil, forwardingScore: UInt32? = nil, mentionedJIDs: [String]? = nil)
+                quotedText: String? = nil, forwardingScore: UInt32? = nil, mentionedJIDs: [String]? = nil, unsupportedFields: [Int]? = nil)
     {
         self.id = id
         self.sender = sender
@@ -50,7 +54,18 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
         self.quotedText = quotedText
         self.forwardingScore = forwardingScore
         self.mentionedJIDs = mentionedJIDs
+        self.unsupportedFields = unsupportedFields
     }
+
+    /// Shown as "Unsupported message", and worth asking the phone for again: stored before the fields were kept,
+    /// or carrying a field this version shows.
+    var isRefetchableUnsupported: Bool {
+        guard label == WhatsAppMessage.unsupportedLabel, !isDeleted else { return false }
+        guard let unsupportedFields else { return true }
+        return unsupportedFields.contains { WhatsAppProto.Message.Field.modelled.contains($0) }
+    }
+
+    static let unsupportedLabel = "Unsupported message"
 }
 
 /// A button under a business message: a link, a number to call, a code to copy, or a reply to the business,
@@ -479,6 +494,16 @@ final class WhatsAppStore {
         var list = messages(in: chat)
         guard let index = list.firstIndex(where: { $0.id == id }) else { return false }
         change(&list[index])
+        messages[chat] = list
+        dirtyChats.insert(chat)
+        return true
+    }
+
+    /// Removes a stored message, such as content a newer version no longer shows as a message.
+    func removeMessage(_ id: String, in chat: String) -> Bool {
+        var list = messages(in: chat)
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return false }
+        list.remove(at: index)
         messages[chat] = list
         dirtyChats.insert(chat)
         return true

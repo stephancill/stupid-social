@@ -59,6 +59,11 @@ public enum AppMetrics {
         StupidMetrics.track("refresh", properties: ["network": network.rawValue, "trigger": trigger, "outcome": "cancelled"], value: milliseconds(duration))
     }
 
+    /// A WhatsApp message the app shows as unsupported, by the `Message` field numbers it carried (no content).
+    static func whatsAppUnsupportedMessage(fields: [Int]) {
+        StupidMetrics.track("whatsapp_unsupported_message", properties: ["fields": fields.sorted().map(String.init).joined(separator: ",")])
+    }
+
     /// A WhatsApp step that failed without failing a refresh, such as decrypting one message or a history sync.
     public static func whatsAppFailed(_ step: String, error: any Error) {
         StupidMetrics.error("whatsapp_error", error: error, properties: ["step": step])

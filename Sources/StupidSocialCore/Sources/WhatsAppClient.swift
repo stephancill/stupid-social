@@ -697,10 +697,46 @@ public actor WhatsAppClient {
             }
             try await fetchGroups()
             requestAvatars(for: store.chats.sorted { ($0.lastTimestamp ?? .distantPast) > ($1.lastTimestamp ?? .distantPast) }.prefix(Self.avatarPrefetchCount).map(\.jid))
+            await refetchUnsupported()
         } catch {
             logger.info("WhatsApp post-login setup failed: \(String(describing: error), privacy: .public)")
         }
     }
+
+    /// Asks the phone again for messages stored as unsupported that this version may show: one on-demand history
+    /// request per message range, newest first, spaced like paging and capped per login so the phone isn't flooded.
+    private func refetchUnsupported() async {
+        var requests = 0
+        var tried = Set<String>()
+        for chat in store.chats.sorted(by: { ($0.lastTimestamp ?? .distantPast) > ($1.lastTimestamp ?? .distantPast) }).map(\.jid) {
+            while requests < Self.unsupportedRefetchLimit {
+                let messages = store.messages(in: chat).sorted { $0.timestamp < $1.timestamp }
+                // The newest unsupported message with a later one to ask from; the request covers what's before it.
+                guard let index = messages.indices.last(where: { messages[$0].isRefetchableUnsupported && !tried.contains(messages[$0].id) && $0 + 1 < messages.count })
+                else { break }
+                let anchor = messages[index + 1]
+                let oldest = messages.indices.first { messages[$0].isRefetchableUnsupported && !tried.contains(messages[$0].id) } ?? index
+                let count = min(index - oldest + 1, Self.unsupportedRefetchCount)
+                let range = messages[max(0, index + 1 - count) ... index]
+                for message in range {
+                    tried.insert(message.id)
+                }
+                requests += 1
+                let received = await (try? requestHistory(chat: chat, before: anchor, count: count)) ?? 0
+                logger.info("WhatsApp refetched unsupported messages: \(received, privacy: .public) of \(count, privacy: .public)")
+                // One the phone didn't send again isn't asked for on later logins (an empty list: fields unknown).
+                for message in range where message.unsupportedFields == nil && message.label == WhatsAppMessage.unsupportedLabel {
+                    if store.messages(in: chat).first(where: { $0.id == message.id })?.unsupportedFields == nil {
+                        _ = store.modifyMessage(message.id, in: chat) { $0.unsupportedFields = [] }
+                    }
+                }
+            }
+        }
+        flush()
+    }
+
+    static let unsupportedRefetchLimit = 20
+    static let unsupportedRefetchCount = 50
 
     private func forgetDevice() async {
         device = nil
@@ -996,8 +1032,19 @@ public actor WhatsAppClient {
         if content.reaction != nil || content.senderKeyDistribution != nil, Self.text(of: content) == nil, Self.label(of: content) == nil {
             return
         }
+        if content.isAlbumHeader || content.isHistoryNotice, Self.text(of: content) == nil, Self.label(of: content) == nil {
+            // Stored as unsupported by an older version.
+            if store.removeMessage(id, in: chat) { pending.chats.insert(chat) }
+            return
+        }
         let text = Self.text(of: content)
-        let label = text == nil ? Self.label(of: content) ?? "Unsupported message" : nil
+        let label = text == nil ? Self.label(of: content) ?? WhatsAppMessage.unsupportedLabel : nil
+        let unsupportedFields = label == WhatsAppMessage.unsupportedLabel ? content.unknownFieldNumbers : nil
+        if label == WhatsAppMessage.unsupportedLabel {
+            let present = content.proto.fields.map(\.number).reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }
+            logger.info("WhatsApp unsupported message fields: \(present.map(String.init).joined(separator: ","), privacy: .public)")
+            AppMetrics.whatsAppUnsupportedMessage(fields: present)
+        }
         let context = content.extendedText?.contextInfo ?? content.media?.contextInfo
         let quotedSender = context?.participant.flatMap { WhatsAppJID(string: $0)?.nonAD.description }
         let quotedText = context?.quotedMessage.map(\.unwrapped).flatMap { Self.text(of: $0) ?? Self.label(of: $0) }
@@ -1007,7 +1054,8 @@ public actor WhatsAppClient {
         let stored = WhatsAppMessage(id: id, sender: sender, isFromMe: isFromMe, timestamp: timestamp, text: text, label: label, quotedId: context?.stanzaID,
                                      reactions: reactions, media: (content.media ?? business?.media).map(Self.media), quotedSender: quotedSender,
                                      buttons: buttons?.isEmpty == false ? buttons : nil, quotedText: context?.stanzaID == nil ? nil : quotedText,
-                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned)
+                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned,
+                                     unsupportedFields: unsupportedFields)
         if store.upsert([stored], in: chat), live {
             store.updateChat(chat) { chat in
                 if isFromMe {
@@ -1039,7 +1087,7 @@ public actor WhatsAppClient {
     }
 
     static func text(of message: WhatsAppProto.Message) -> String? {
-        let text = message.conversation ?? message.extendedText?.text ?? message.media?.caption ?? message.business?.text
+        let text = message.conversation ?? message.extendedText?.text ?? message.media?.caption ?? message.business?.text ?? message.replyText
         return text?.isEmpty == false ? text : nil
     }
 
@@ -1057,8 +1105,22 @@ public actor WhatsAppClient {
         if message.contact != nil || message.contactsArray != nil { return "Contact" }
         if let location = message.location { return location.isLive ? "Live location" : "Location" }
         if let poll = message.poll { return poll.name.map { "Poll: \($0)" } ?? "Poll" }
+        if let call = message.callLog { return label(of: call) }
         if let media = message.business?.media { return label(of: media) }
         return nil
+    }
+
+    /// As WhatsApp words a call in the chat: "Missed voice call", "Video call, 3:05".
+    static func label(of call: WhatsAppProto.CallLogMessage) -> String {
+        let kind = call.isVideo ? "video call" : "voice call"
+        switch call.outcome {
+        case .missed, .silencedByDND, .silencedUnknownCaller: return "Missed \(kind)"
+        case .rejected, .failed: return "Declined \(kind)"
+        default: break
+        }
+        let capitalized = kind.prefix(1).uppercased() + kind.dropFirst()
+        guard call.outcome == .connected, let seconds = call.durationSeconds, seconds > 0 else { return capitalized }
+        return "\(capitalized), \(seconds / 60):\(String(format: "%02d", seconds % 60))"
     }
 
     private static func label(of media: WhatsAppProto.MediaMessage) -> String {
@@ -1188,6 +1250,11 @@ public actor WhatsAppClient {
                 guard let message = info.message else {
                     // A message deleted for everyone comes as a revoke stub without its content.
                     if info.isRevoked {
+                        // An edit is kept on the phone as a row of its own with its original's time, and comes back
+                        // as one more revoke stub once the original is deleted: skip a stub that shares a stored
+                        // message's sender and second.
+                        let senderID = WhatsAppJID(string: sender)?.nonAD.description ?? sender
+                        if store.messages(in: chat).contains(where: { $0.id != id && $0.sender == senderID && $0.timestamp == time }) { continue }
                         let deleted = WhatsAppMessage(id: id, sender: WhatsAppJID(string: sender)?.nonAD.description ?? sender, isFromMe: isFromMe, timestamp: time,
                                                       text: nil, label: nil, isDeleted: true)
                         if store.upsert([deleted], in: chat) { pending.chats.insert(chat) }
