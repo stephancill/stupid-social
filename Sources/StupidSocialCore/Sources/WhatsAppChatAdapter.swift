@@ -397,12 +397,35 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
             }.sorted { $0.count == $1.count ? $0.emoji < $1.emoji : $0.count > $1.count }
         }
         resolveQuotes(of: messages)
-        return ChatRendering(messages: messages.map(chatMessage), reactions: reactions)
+        let shown = Self.albums(messages)
+        return ChatRendering(messages: shown.map { chatMessage($0[0], album: $0) }, reactions: reactions)
     }
 
-    private func chatMessage(_ message: WhatsAppMessage) -> ChatMessage {
+    /// An album's photos and videos, which WhatsApp sends as one message each, as one message: runs of one sender's
+    /// items with the same `albumId`, shown as the item with the caption (else the first). Items deleted from an album
+    /// drop out of it, as in WhatsApp; an album whose every item was deleted shows as one deleted message.
+    nonisolated static func albums(_ messages: [WhatsAppMessage]) -> [[WhatsAppMessage]] {
+        var groups: [[WhatsAppMessage]] = []
+        for message in messages {
+            if let albumId = message.albumId, let last = groups.last?.last, last.albumId == albumId, last.sender == message.sender {
+                groups[groups.count - 1].append(message)
+            } else {
+                groups.append([message])
+            }
+        }
+        return groups.map { group in
+            guard group.count > 1 else { return group }
+            let visible = group.filter { !$0.isDeleted }
+            guard let first = visible.first else { return [group[0]] }
+            let shown = visible.first { $0.text?.isEmpty == false } ?? first
+            return [shown] + visible.filter { $0.id != shown.id }
+        }
+    }
+
+    /// `album` is every item an album message shows, itself first.
+    private func chatMessage(_ message: WhatsAppMessage, album: [WhatsAppMessage] = []) -> ChatMessage {
         let sender = ChatUser(id: message.isFromMe ? "me" : message.sender, name: message.isFromMe ? "You" : names[message.sender], avatarURL: message.isFromMe ? nil : avatars[message.sender])
-        let embeds = message.isDeleted ? [] : message.media.map { embeds(for: $0, message: message) } ?? []
+        let embeds = message.isDeleted ? [] : (album.count > 1 ? album : [message]).flatMap { member in member.media.map { embeds(for: $0, message: member) } ?? [] }
         let text: String? = if message.isDeleted {
             "This message was deleted."
         } else if let text = message.text, !text.isEmpty {

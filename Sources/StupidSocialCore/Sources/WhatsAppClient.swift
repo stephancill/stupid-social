@@ -1001,6 +1001,17 @@ public actor WhatsAppClient {
             if store.removeMessage(id, in: chat) { pending.chats.insert(chat) }
             return
         }
+        let association = content.association ?? message.association
+        if let association, let type = association.type, WhatsAppProto.MessageAssociation.dualUploads.contains(type),
+           let parent = association.parentId, let media = content.media,
+           store.modifyMessage(parent, in: chat, { $0.media = Self.media(media) })
+        {
+            // The HD (or original) copy of a photo or video already stored replaces its media, as WhatsApp shows it.
+            _ = store.removeMessage(id, in: chat)
+            pending.chats.insert(chat)
+            return
+        }
+        let albumId = association?.type == WhatsAppProto.MessageAssociation.mediaAlbum ? association?.parentId : nil
         let text = Self.text(of: content)
         let label = text == nil ? Self.label(of: content) ?? WhatsAppMessage.unsupportedLabel : nil
         if label == WhatsAppMessage.unsupportedLabel {
@@ -1017,7 +1028,8 @@ public actor WhatsAppClient {
         let stored = WhatsAppMessage(id: id, sender: sender, isFromMe: isFromMe, timestamp: timestamp, text: text, label: label, quotedId: context?.stanzaID,
                                      reactions: reactions, media: (content.media ?? business?.media).map(Self.media), quotedSender: quotedSender,
                                      buttons: buttons?.isEmpty == false ? buttons : nil, quotedText: context?.stanzaID == nil ? nil : quotedText,
-                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned)
+                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned,
+                                     albumId: albumId)
         if store.upsert([stored], in: chat), live {
             store.updateChat(chat) { chat in
                 if isFromMe {

@@ -562,6 +562,12 @@ public extension WhatsAppProto {
             proto.message(Field.messageContextInfo)
         }
 
+        /// `MessageContextInfo.messageAssociation` (10): the message this one belongs to, such as the album it is
+        /// in or the photo it is the HD copy of.
+        public var association: MessageAssociation? {
+            messageContextInfo?.message(10).map(MessageAssociation.init)
+        }
+
         public var contact: ContactMessage? {
             proto.message(Field.contact).map(ContactMessage.init)
         }
@@ -955,6 +961,22 @@ public extension WhatsAppProto {
                 name = proto.string(3)
                 address = proto.string(4)
             }
+        }
+    }
+
+    /// waE2E `MessageAssociation`: how a message belongs to another (its `parentMessageKey`).
+    struct MessageAssociation: WhatsAppProtoDecodable, Equatable {
+        /// `MessageAssociation.AssociationType`: 1 an album's item; the dual uploads are a better copy of their
+        /// parent's photo or video, sent after it (HD, original quality, HEVC, AV1, streamed HD).
+        public static let mediaAlbum: UInt64 = 1
+        public static let dualUploads: Set<UInt64> = [5, 10, 19, 21, 22, 23, 24]
+
+        public var type: UInt64?
+        public var parentId: String?
+
+        public init(proto: ProtoMessage) {
+            type = proto.uint64(1)
+            parentId = proto.message(2).map(MessageKey.init)?.id
         }
     }
 

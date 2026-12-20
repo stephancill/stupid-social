@@ -381,7 +381,7 @@ final class WhatsAppCodecTests: XCTestCase {
     }
 
     /// Types seen as "Unsupported message" in a real account's history (field numbers from whatsmeow's E2E proto).
-    func testAlbumsCallsAndNewerPollsDecode() {
+    func testAlbumsCallsAndNewerPollsDecode() throws {
         var image = ProtoMessage()
         image.set(1, "https://mmg.whatsapp.net/x")
         var child = ProtoMessage()
@@ -454,6 +454,45 @@ final class WhatsAppCodecTests: XCTestCase {
         XCTAssertTrue(historyNotice.isHistoryNotice)
         XCTAssertNil(WhatsAppClient.text(of: historyNotice))
         XCTAssertNil(WhatsAppClient.label(of: historyNotice))
+    }
+
+    /// An album's items carry `messageContextInfo.messageAssociation` naming the album header; an HD copy names
+    /// the photo it upgrades (whatsmeow `MessageAssociation`).
+    func testAlbumItemsAndHDCopiesDecodeAndGroup() throws {
+        func associated(type: UInt64, parent: String) -> P.Message {
+            var key = ProtoMessage()
+            key.set(3, parent)
+            var association = ProtoMessage()
+            association.set(1, type)
+            association.set(2, key)
+            var context = ProtoMessage()
+            context.set(10, association)
+            var inner = ProtoMessage()
+            inner.set(P.Message.Field.image, ProtoMessage())
+            inner.set(P.Message.Field.messageContextInfo, context)
+            var futureProof = ProtoMessage()
+            futureProof.set(1, inner)
+            var outer = ProtoMessage()
+            outer.set(P.Message.Field.associatedChild, futureProof)
+            return P.Message(proto: outer).unwrapped
+        }
+        let item = try XCTUnwrap(associated(type: 1, parent: "ALBUM").association)
+        XCTAssertEqual(item.type, P.MessageAssociation.mediaAlbum)
+        XCTAssertEqual(item.parentId, "ALBUM")
+        let hd = try XCTUnwrap(associated(type: 10, parent: "PHOTO").association)
+        XCTAssertTrue(try P.MessageAssociation.dualUploads.contains(XCTUnwrap(hd.type)))
+        XCTAssertEqual(hd.parentId, "PHOTO")
+
+        func message(_ id: String, album: String?, sender: String = "a", deleted: Bool = false, text: String? = nil) -> WhatsAppMessage {
+            WhatsAppMessage(id: id, sender: sender, isFromMe: false, timestamp: Date(timeIntervalSince1970: 1), text: text, label: "Photo", isDeleted: deleted, albumId: album)
+        }
+        let groups = WhatsAppChatAdapter.albums([
+            message("1", album: nil),
+            message("2", album: "A", deleted: true), message("3", album: "A"), message("4", album: "A", text: "caption"), message("5", album: "A", deleted: true),
+            message("6", album: "B", deleted: true), message("7", album: "B", deleted: true),
+            message("8", album: "A", sender: "b"),
+        ])
+        XCTAssertEqual(groups.map { $0.map(\.id) }, [["1"], ["4", "3"], ["6"], ["8"]])
     }
 
     func testBusinessMessagesDecode() throws {

@@ -30,9 +30,11 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
     public var forwardingScore: UInt32?
     /// JIDs the text mentions as `@<user>`.
     public var mentionedJIDs: [String]?
+    /// The album this photo or video is in: its header message's id. WhatsApp shows an album as one message.
+    public var albumId: String?
 
     public init(id: String, sender: String, isFromMe: Bool, timestamp: Date, text: String?, label: String?, quotedId: String? = nil, isDeleted: Bool = false, editedAt: Date? = nil, reactions: [String: String] = [:], media: WhatsAppMedia? = nil, quotedSender: String? = nil, buttons: [WhatsAppButton]? = nil,
-                quotedText: String? = nil, forwardingScore: UInt32? = nil, mentionedJIDs: [String]? = nil)
+                quotedText: String? = nil, forwardingScore: UInt32? = nil, mentionedJIDs: [String]? = nil, albumId: String? = nil)
     {
         self.id = id
         self.sender = sender
@@ -50,6 +52,7 @@ public struct WhatsAppMessage: Codable, Hashable, Sendable {
         self.quotedText = quotedText
         self.forwardingScore = forwardingScore
         self.mentionedJIDs = mentionedJIDs
+        self.albumId = albumId
     }
 
     static let unsupportedLabel = "Unsupported message"
