@@ -59,6 +59,55 @@ final class FarcasterDecodingTests: XCTestCase {
         XCTAssertEqual(response.notifications[0].notificationDate.timeIntervalSince1970, 1_777_273_644)
     }
 
+    func testDecodesFidsSentAsStrings() throws {
+        let json = #"""
+        {
+          "notifications": [
+            {
+              "type": "reply",
+              "user": {"fid": "4294967366", "username": "large"},
+              "cast": {
+                "hash": "0xabc",
+                "text": "hi @small",
+                "author": {"fid": "4294967366", "username": "large"},
+                "parent_author": {"fid": "4294967367"},
+                "mentioned_profiles": [{"fid": 3, "username": "small"}],
+                "mentioned_profiles_ranges": [{"start": 3, "end": 4}]
+              },
+              "timestamp": "2026-12-20T07:07:24.000Z"
+            },
+            {
+              "type": "likes",
+              "cast": {"hash": "0xdef", "author": {"fid": 3}, "parent_author": {"fid": null}},
+              "reactions": [{"fid": "4294967368"}, {"username": "nofid"}],
+              "follows": [{"fid": "4294967369"}]
+            }
+          ],
+          "next": {}
+        }
+        """#.data(using: .utf8)!
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter.date(from: value)!
+        }
+
+        let notifications = try decoder.decode(FarcasterNotificationsResponse.self, from: json).notifications
+
+        XCTAssertEqual(notifications[0].user?.fid, 4_294_967_366)
+        XCTAssertEqual(notifications[0].cast?.author?.fid, 4_294_967_366)
+        XCTAssertEqual(notifications[0].cast?.parentAuthor?.fid, 4_294_967_367)
+        XCTAssertEqual(notifications[0].cast?.mentionedProfiles?.first?.fid, 3)
+        XCTAssertEqual(notifications[1].cast?.author?.fid, 3)
+        XCTAssertNil(notifications[1].cast?.parentAuthor?.fid)
+        XCTAssertEqual(notifications[1].reactions?.map(\.fid), [4_294_967_368, nil])
+        XCTAssertEqual(notifications[1].follows?.first?.fid, 4_294_967_369)
+    }
+
     func testDecodesPrLikesWithHydratedCast() throws {
         let json = #"""
         {

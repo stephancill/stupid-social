@@ -182,8 +182,50 @@ public struct FarcasterClient {
     }
 }
 
+/// A fid as Hypersnap sends it: a number below 2^32, a string from there up ("4294967366", observed 2026-12-20).
+@propertyWrapper
+public struct FarcasterFid: Decodable {
+    public var wrappedValue: UInt64
+
+    public init(wrappedValue: UInt64) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let number = try? container.decode(UInt64.self) {
+            wrappedValue = number
+        } else if let fid = try UInt64(container.decode(String.self)) {
+            wrappedValue = fid
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected a fid")
+        }
+    }
+}
+
+/// A fid that may be missing or null, sent as `FarcasterFid` describes.
+@propertyWrapper
+public struct OptionalFarcasterFid: Decodable {
+    public var wrappedValue: UInt64?
+
+    public init(wrappedValue: UInt64?) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        wrappedValue = container.decodeNil() ? nil : try FarcasterFid(from: decoder).wrappedValue
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_: OptionalFarcasterFid.Type, forKey key: Key) throws -> OptionalFarcasterFid {
+        try decodeIfPresent(OptionalFarcasterFid.self, forKey: key) ?? OptionalFarcasterFid(wrappedValue: nil)
+    }
+}
+
 public struct FarcasterUserResponse: Decodable {
-    public let fid: UInt64
+    @FarcasterFid public var fid: UInt64
     public let username: String?
     public let displayName: String?
     public let pfpUrl: URL?
@@ -296,7 +338,7 @@ struct FarcasterEmbed: Decodable {
 }
 
 struct FarcasterMentionedProfile: Decodable {
-    let fid: UInt64
+    @FarcasterFid var fid: UInt64
     let username: String?
 }
 
@@ -306,18 +348,18 @@ struct FarcasterMentionRange: Decodable {
 }
 
 struct FarcasterParentAuthorResponse: Decodable {
-    let fid: UInt64?
+    @OptionalFarcasterFid var fid: UInt64?
 }
 
 struct FarcasterReactionResponse: Decodable {
-    let fid: UInt64?
+    @OptionalFarcasterFid var fid: UInt64?
     let username: String?
     let displayName: String?
     let pfpUrl: URL?
 }
 
 struct FarcasterFollowResponse: Decodable {
-    let fid: UInt64?
+    @OptionalFarcasterFid var fid: UInt64?
     let username: String?
     let displayName: String?
     let pfpUrl: URL?
