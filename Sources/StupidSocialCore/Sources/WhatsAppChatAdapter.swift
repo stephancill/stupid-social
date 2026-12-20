@@ -200,8 +200,7 @@ public final class WhatsAppChatAdapter: ChatAdapter, ChatLiveUpdating, ChatReadO
 
     private static func isLegacyLabel(_ message: WhatsAppMessage) -> Bool {
         guard message.media == nil, let label = message.label else { return false }
-        if label == WhatsAppMessage.unsupportedLabel { return message.isRefetchableUnsupported }
-        return ["Photo", "Video", "Audio", "Voice message", "Sticker"].contains(label) || label.hasPrefix("Document")
+        return ["Photo", "Video", "Audio", "Voice message", "Sticker", WhatsAppMessage.unsupportedLabel].contains(label) || label.hasPrefix("Document")
     }
 
     public func startFollowing() async {

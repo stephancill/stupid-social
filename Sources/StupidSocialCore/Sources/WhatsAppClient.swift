@@ -697,46 +697,10 @@ public actor WhatsAppClient {
             }
             try await fetchGroups()
             requestAvatars(for: store.chats.sorted { ($0.lastTimestamp ?? .distantPast) > ($1.lastTimestamp ?? .distantPast) }.prefix(Self.avatarPrefetchCount).map(\.jid))
-            await refetchUnsupported()
         } catch {
             logger.info("WhatsApp post-login setup failed: \(String(describing: error), privacy: .public)")
         }
     }
-
-    /// Asks the phone again for messages stored as unsupported that this version may show: one on-demand history
-    /// request per message range, newest first, spaced like paging and capped per login so the phone isn't flooded.
-    private func refetchUnsupported() async {
-        var requests = 0
-        var tried = Set<String>()
-        for chat in store.chats.sorted(by: { ($0.lastTimestamp ?? .distantPast) > ($1.lastTimestamp ?? .distantPast) }).map(\.jid) {
-            while requests < Self.unsupportedRefetchLimit {
-                let messages = store.messages(in: chat).sorted { $0.timestamp < $1.timestamp }
-                // The newest unsupported message with a later one to ask from; the request covers what's before it.
-                guard let index = messages.indices.last(where: { messages[$0].isRefetchableUnsupported && !tried.contains(messages[$0].id) && $0 + 1 < messages.count })
-                else { break }
-                let anchor = messages[index + 1]
-                let oldest = messages.indices.first { messages[$0].isRefetchableUnsupported && !tried.contains(messages[$0].id) } ?? index
-                let count = min(index - oldest + 1, Self.unsupportedRefetchCount)
-                let range = messages[max(0, index + 1 - count) ... index]
-                for message in range {
-                    tried.insert(message.id)
-                }
-                requests += 1
-                let received = await (try? requestHistory(chat: chat, before: anchor, count: count)) ?? 0
-                logger.info("WhatsApp refetched unsupported messages: \(received, privacy: .public) of \(count, privacy: .public)")
-                // One the phone didn't send again isn't asked for on later logins (an empty list: fields unknown).
-                for message in range where message.unsupportedFields == nil && message.label == WhatsAppMessage.unsupportedLabel {
-                    if store.messages(in: chat).first(where: { $0.id == message.id })?.unsupportedFields == nil {
-                        _ = store.modifyMessage(message.id, in: chat) { $0.unsupportedFields = [] }
-                    }
-                }
-            }
-        }
-        flush()
-    }
-
-    static let unsupportedRefetchLimit = 20
-    static let unsupportedRefetchCount = 50
 
     private func forgetDevice() async {
         device = nil
@@ -1039,7 +1003,6 @@ public actor WhatsAppClient {
         }
         let text = Self.text(of: content)
         let label = text == nil ? Self.label(of: content) ?? WhatsAppMessage.unsupportedLabel : nil
-        let unsupportedFields = label == WhatsAppMessage.unsupportedLabel ? content.unknownFieldNumbers : nil
         if label == WhatsAppMessage.unsupportedLabel {
             let present = content.proto.fields.map(\.number).reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }
             logger.info("WhatsApp unsupported message fields: \(present.map(String.init).joined(separator: ","), privacy: .public)")
@@ -1054,8 +1017,7 @@ public actor WhatsAppClient {
         let stored = WhatsAppMessage(id: id, sender: sender, isFromMe: isFromMe, timestamp: timestamp, text: text, label: label, quotedId: context?.stanzaID,
                                      reactions: reactions, media: (content.media ?? business?.media).map(Self.media), quotedSender: quotedSender,
                                      buttons: buttons?.isEmpty == false ? buttons : nil, quotedText: context?.stanzaID == nil ? nil : quotedText,
-                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned,
-                                     unsupportedFields: unsupportedFields)
+                                     forwardingScore: context?.isForwarded == true ? max(context?.forwardingScore ?? 1, 1) : nil, mentionedJIDs: mentioned.isEmpty ? nil : mentioned)
         if store.upsert([stored], in: chat), live {
             store.updateChat(chat) { chat in
                 if isFromMe {
