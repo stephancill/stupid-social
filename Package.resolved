@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/stephancill/stupid-chatkit",
       "state" : {
-        "revision" : "f94cb12bd563caa13abce3690ca24a8446748656",
-        "version" : "0.10.30"
+        "revision" : "185c341d9bdf46f28cf307063f42e18e31b51fa4",
+        "version" : "0.10.31"
       }
     },
     {
