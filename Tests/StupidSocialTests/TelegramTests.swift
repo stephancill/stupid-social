@@ -645,6 +645,23 @@ final class TelegramTests: XCTestCase {
         XCTAssertFalse(old.isUnread)
     }
 
+    /// Telegram names only the latest three people who reacted (observed 2026-12-21).
+    func testMessagesWithMoreReactionsThanNamedPeopleNeedTheFullList() {
+        let message = { (counts: [Int], named: Int) in
+            TelegramMessage(
+                id: 1, date: Date(), text: "",
+                reactions: counts.map { TelegramReaction(emoji: "❤", count: $0, isMine: false) },
+                reactors: (0 ..< named).map { TelegramReactor(emoji: "❤", peerId: Int64($0), isMine: false) },
+                senderId: 1, isOutgoing: true, replyToId: nil, isService: false,
+            )
+        }
+        XCTAssertTrue(TelegramChatAdapter.namesOnlySomeReactors(message([6], 3)))
+        XCTAssertTrue(TelegramChatAdapter.namesOnlySomeReactors(message([3, 1], 3)))
+        XCTAssertFalse(TelegramChatAdapter.namesOnlySomeReactors(message([2, 1], 3)))
+        // Broadcast channels name nobody and refuse the full list.
+        XCTAssertFalse(TelegramChatAdapter.namesOnlySomeReactors(message([17], 0)))
+    }
+
     func testReactionUpdatesConcernOnlyTheirChat() {
         let dm = TelegramPeer(kind: .user, id: 185_733_531, accessHash: 2)
         let reaction = TLObject("updates", ["updates": .vector([.object(TLObject("updateMessageReactions", [

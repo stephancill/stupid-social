@@ -1990,6 +1990,17 @@ public actor TelegramClient: ChatListProvider {
         return TelegramMediaParser.reactions(of: TLObject("message", ["reactions": reactions]))
     }
 
+    /// Everyone who reacted to a message, newest first, up to 100 (`messages.getMessageReactionsList`): the message
+    /// itself names only the latest three. Broadcast channels refuse it (`BROADCAST_FORBIDDEN`).
+    public func reactors(peer: TelegramPeer, messageId: Int32) async throws -> (reactors: [TelegramReactor], names: [Int64: String], avatars: [Int64: URL]) {
+        try requireAccount()
+        guard let result = try await invoke(TLObject("messages.getMessageReactionsList", [
+            "peer": .object(peer.inputPeer), "id": .int(messageId), "limit": .int(100),
+        ])).object else { throw TelegramError.protocolViolation("no reactions list") }
+        let people = page(from: result, peer: peer)
+        return (result.objects("reactions").compactMap(TelegramMediaParser.reactor), people.names, people.avatars)
+    }
+
     /// The user's messages with reactions they haven't seen, newest first (`messages.getUnreadReactions`).
     public func unreadReactionMessageIds(peer: TelegramPeer, limit: Int = 100) async throws -> [Int32] {
         try requireAccount()

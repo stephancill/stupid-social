@@ -53,10 +53,13 @@ Commands:
                               beyond the chat (such as Refresh) in a chat the user named for testing
   reactions --peer K          the emoji the account may react with there: messages.getAvailableReactions (active,
                               and not premium unless the account is), narrowed by the chat's available_reactions
+  reactors [--peer K] [--msg-id N] [--limit N]   who reacted, in full (messages.getMessageReactionsList), against the
+                              few in recent_reactions; prints counts only, no names
   raw --method name --json '{...}'   any method, with peers like {"_": "inputPeerSelf"}
 """
 
 import argparse
+import base64
 import getpass
 import hashlib
 import json
@@ -862,6 +865,27 @@ class Store:
         os.chmod(SESSION_PATH, 0o600)
 
 
+class SimulatorStore(Store):
+    """The booted simulator app's own sign-in, kept in memory: nothing is written to disk or back to the app."""
+
+    def __init__(self, account_id: str | None):
+        import sim_keychain
+
+        saved = sim_keychain.load_credentials("telegram", account_id)
+        keys = saved["keys"]
+        # Swift encodes [Int: Value] as an object; older encoders write a flat key, value array.
+        pairs = keys.items() if isinstance(keys, dict) else zip(keys[::2], keys[1::2])
+        self.data = {
+            "dc": saved["homeDC"],
+            "keys": {str(dc): {"auth_key": base64.b64decode(key["authKey"]).hex(), "salt": key["salt"], "time_offset": key.get("timeOffset", 0)} for dc, key in pairs},
+            "peers": {},
+            "authorized_dcs": saved.get("authorizedDCs", []),
+        }
+
+    def save(self):
+        pass
+
+
 def local_env() -> dict[str, str]:
     """The environment, with .env.local filling in what it doesn't set."""
     env = dict(os.environ)
@@ -894,8 +918,8 @@ def to_json(value):
 class Client:
     """The account's session on its home DC, following *_MIGRATE_X errors to another DC."""
 
-    def __init__(self):
-        self.store = Store()
+    def __init__(self, store: Store | None = None):
+        self.store = store or Store()
         self.session = Session(self.store, self.store.data["dc"])
 
     def call(self, method: dict):
@@ -1278,6 +1302,8 @@ def unpack_waveform(data: bytes) -> list[int]:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--simulator", action="store_true", help="use the booted simulator app's sign-in, in memory only, instead of logs/telegram-session.json")
+    parser.add_argument("--account-id", help="with --simulator, the app's account id when several Telegram accounts exist")
     sub = parser.add_subparsers(dest="command", required=True)
     handshake = sub.add_parser("handshake")
     handshake.add_argument("--dc", type=int, default=2)
@@ -1393,6 +1419,10 @@ def main():
     press.add_argument("--column", type=int, default=0)
     reactions = sub.add_parser("reactions", help="the emoji the account may react with in a chat")
     reactions.add_argument("--peer", required=True)
+    reactors = sub.add_parser("reactors", help="messages.getMessageReactionsList against each message's recent_reactions, as counts")
+    reactors.add_argument("--peer", help="one chat; otherwise the newest groups")
+    reactors.add_argument("--msg-id", type=int, help="one message; otherwise those in recent history with more reactions than recent_reactions lists")
+    reactors.add_argument("--limit", type=int, default=100, help="reactors per page")
     chat_info = sub.add_parser("chat-info", help="a group's full info and whether you may edit it")
     chat_info.add_argument("--peer", required=True)
     edit_chat = sub.add_parser("edit-chat", help="rename a group or replace its description")
@@ -1442,7 +1472,7 @@ def main():
         print(f"Auth key on DC {args.dc} in {time.time() - started:.1f}s: id {sha1(auth_key)[-8:].hex()}, time offset {conn.time_offset:.1f}s")
         return
 
-    client = Client()
+    client = Client(SimulatorStore(args.account_id) if args.simulator else None)
     if args.command == "config":
         config = client.call({"_": "help.getConfig"})
         print(json.dumps({"this_dc": config["this_dc"], "date": config["date"], "dc_options": [(o["id"], o["ip_address"], o["port"], [k for k in o if o[k] is True]) for o in config["dc_options"]]}, indent=1))
@@ -2059,6 +2089,50 @@ def main():
         else:
             allowed = usable
         print(json.dumps({"premium": premium, "chat_reactions": kind, "count": len(allowed), "allowed": "".join(allowed)}, indent=1, ensure_ascii=False))
+    elif args.command == "reactors":
+        if args.peer and args.peer.startswith(("user:", "channel:")) and args.peer not in client.store.data["peers"]:
+            pages = client.call({"_": "messages.getDialogs", "offset_date": 0, "offset_id": 0, "offset_peer": {"_": "inputPeerEmpty"}, "limit": 100, "hash": 0})
+            client.remember_peers(pages["users"], pages["chats"])
+        if args.peer:
+            peers = [args.peer]
+        else:
+            dialogs = client.call({"_": "messages.getDialogs", "offset_date": 0, "offset_id": 0, "offset_peer": {"_": "inputPeerEmpty"}, "limit": 60, "hash": 0})
+            client.remember_peers(dialogs["users"], dialogs["chats"])
+            peers = [key for key in (peer_key(d["peer"]) for d in dialogs["dialogs"] if d["_"] == "dialog") if not key.startswith("user")][:12]
+        shown = 0
+        for key in peers:
+            peer = client.input_peer(key)
+            offset, count = (args.msg_id + 1, 1) if args.msg_id else (0, 100)
+            history = client.call({"_": "messages.getHistory", "peer": peer, "offset_id": offset, "offset_date": 0, "add_offset": 0, "limit": count, "max_id": 0, "min_id": 0, "hash": 0})
+            for message in history["messages"]:
+                reactions = message.get("reactions")
+                if not reactions:
+                    continue
+                total, recent = sum(r["count"] for r in reactions["results"]), reactions.get("recent_reactions") or []
+                if not args.msg_id and total <= len(recent):
+                    continue
+                line = f"{key} #{message['id']} total={total} recent={len(recent)} can_see_list={bool(reactions.get('can_see_list'))}"
+                offset, listed, pages = None, [], 0
+                try:
+                    while True:
+                        method = {"_": "messages.getMessageReactionsList", "peer": peer, "id": message["id"], "limit": args.limit}
+                        if offset:
+                            method["offset"] = offset
+                        page = client.call(method)
+                        listed += page["reactions"]
+                        pages += 1
+                        offset = page.get("next_offset")
+                        if not offset or pages == 5:
+                            break
+                    dates = [r["date"] for r in listed]
+                    unnamed = {json.dumps(r["peer_id"]) for r in listed} - {json.dumps({"_": "peerUser", "user_id": u["id"]}) for u in page["users"]}
+                    line += f" list_count={page['count']} listed={len(listed)} pages={pages} newest_first={dates == sorted(dates, reverse=True)} missing_users={len(unnamed)} min_users={sum(bool(u.get('min')) for u in page['users'])} mine={sum(bool(r.get('my')) for r in listed)}"
+                except RpcError as error:
+                    line += f" error={error.message}"
+                print(line)
+                shown += 1
+                if shown == 12:
+                    return
     elif args.command == "resolve":
         result = client.call({"_": "contacts.resolveUsername", "username": args.username.lstrip("@")})
         client.remember_peers(result["users"], result["chats"])

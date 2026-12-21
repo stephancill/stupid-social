@@ -505,12 +505,14 @@ enum TelegramMediaParser {
             guard let reaction = result["reaction"]?.object, let count = result["count"]?.int else { return nil }
             return TelegramReaction(emoji: emoji(reaction), count: Int(count), isMine: result["chosen_order"] != nil)
         }
-        let reactors = reactions.objects("recent_reactions").compactMap { recent -> TelegramReactor? in
-            guard let reaction = recent["reaction"]?.object, let peer = recent["peer_id"]?.object else { return nil }
-            let id = peer["user_id"]?.long ?? peer["channel_id"]?.long ?? peer["chat_id"]?.long ?? 0
-            return TelegramReactor(emoji: emoji(reaction), peerId: id, isMine: recent.flag("my"), isUnread: recent.flag("unread"))
-        }
-        return (totals, reactors)
+        return (totals, reactions.objects("recent_reactions").compactMap(reactor))
+    }
+
+    /// One person's reaction (`messagePeerReaction`).
+    static func reactor(_ peerReaction: TLObject) -> TelegramReactor? {
+        guard let reaction = peerReaction["reaction"]?.object, let peer = peerReaction["peer_id"]?.object else { return nil }
+        let id = peer["user_id"]?.long ?? peer["channel_id"]?.long ?? peer["chat_id"]?.long ?? 0
+        return TelegramReactor(emoji: emoji(reaction), peerId: id, isMine: peerReaction.flag("my"), isUnread: peerReaction.flag("unread"))
     }
 
     private static func emoji(_ reaction: TLObject) -> String {

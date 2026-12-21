@@ -88,6 +88,10 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     private var pendingReferences: Set<Int32> = []
     /// Custom emoji asked for, so a refresh doesn't ask again, even when one couldn't load (its fallback emoji shows).
     private var requestedEmojiIds: Set<Int64> = []
+    /// Everyone who reacted, for messages with more reactions than the few they name, with the message's reactions
+    /// as they were asked for: the list is out of date once those change.
+    private var allReactors: [Int32: (reactions: [TelegramReaction], recent: [TelegramReactor], people: [TelegramReactor])] = [:]
+    private var loadingReactors: Set<Int32> = []
     /// An album's other messages → the message it shows as, so replies to any of them quote the album.
     private var albumIds: [Int32: Int32] = [:]
 
@@ -810,8 +814,8 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
     }
 
     public func reactors(of emoji: String, on messageId: String) -> [ChatReactor] {
-        guard let id = Int32(messageId) else { return [] }
-        return (loaded[id]?.reactors ?? []).filter { $0.emoji == emoji }.map { reactor in
+        guard let id = Int32(messageId), let message = loaded[id] else { return [] }
+        return reactors(on: message).filter { $0.emoji == emoji }.map { reactor in
             ChatReactor(
                 user: reactor.isMine ? ChatUser(id: "you", name: "You", avatarURL: nil) : ChatUser(id: String(reactor.peerId), name: names[reactor.peerId], avatarURL: avatars[reactor.peerId]),
                 date: nil,
@@ -840,6 +844,37 @@ public final class TelegramChatAdapter: ChatAdapter, ChatEditing, ChatDeleting, 
         }
         for id in missing where !found.messages.contains(where: { $0.id == id }) {
             unavailableReferences.insert(String(id))
+        }
+    }
+
+    /// Everyone who reacted once loaded, until then the latest few the message names. The chat asks as the message
+    /// shows, so the list is usually there by the time it opens.
+    private func reactors(on message: TelegramMessage) -> [TelegramReactor] {
+        guard Self.namesOnlySomeReactors(message) else { return message.reactors }
+        if let all = allReactors[message.id], all.reactions == message.reactions, all.recent == message.reactors {
+            return all.people
+        }
+        loadReactors(of: message)
+        return message.reactors
+    }
+
+    /// Whether Telegram left out some of the people who reacted. A message that names nobody is in a broadcast
+    /// channel, which doesn't say who reacted.
+    nonisolated static func namesOnlySomeReactors(_ message: TelegramMessage) -> Bool {
+        !message.reactors.isEmpty && message.reactions.reduce(0) { $0 + $1.count } > message.reactors.count
+    }
+
+    private func loadReactors(of message: TelegramMessage) {
+        guard loadingReactors.insert(message.id).inserted else { return }
+        Task { [weak self, client, peer] in
+            let found = try? await client.reactors(peer: peer, messageId: message.id)
+            guard let self else { return }
+            loadingReactors.remove(message.id)
+            guard let found else { return }
+            names.merge(found.names) { $1 }
+            avatars.merge(found.avatars) { $1 }
+            allReactors[message.id] = (message.reactions, message.reactors, found.reactors)
+            onChange?()
         }
     }
 
