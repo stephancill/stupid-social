@@ -272,10 +272,27 @@ public final class ApronService {
         if let pending = pendingSessions[serverURL] {
             return try await pending.value
         }
-        let task = Task { try await open(serverURL: serverURL) }
+        let task = Task {
+            do {
+                let session = try await open(serverURL: serverURL)
+                // Shared here rather than by the caller, so `closeSessions` always finds it pending or shared.
+                try Task.checkCancellation()
+                share(session)
+                pendingSessions[serverURL] = nil
+                return session
+            } catch {
+                // Cancelled by `closeSessions`, which already removed it; a newer one may be pending.
+                if Task.isCancelled { throw CancellationError() }
+                pendingSessions[serverURL] = nil
+                throw error
+            }
+        }
         pendingSessions[serverURL] = task
-        defer { pendingSessions[serverURL] = nil }
-        let session = try await task.value
+        return try await task.value
+    }
+
+    private func share(_ session: ApronSession) {
+        let serverURL = session.serverURL
         sharedSessions[serverURL] = session
         session.connection.observe(notifications: { [weak self] method, _ in
             // A later `server` frame fully replaces the last one, such as after sign-in (§3.1).
@@ -287,7 +304,6 @@ public final class ApronService {
                 self?.sharedSessions[serverURL] = nil
             }
         })
-        return session
     }
 
     /// A server's custom emoji catalog, fetched once per `catalog_url`; a failed fetch is tried again next time.
@@ -311,8 +327,13 @@ public final class ApronService {
         }
     }
 
-    /// Closes shared connections, such as when the app goes to the background; the next use reopens them.
+    /// Closes shared connections, and ones still opening, such as when the app goes to the background; the next use
+    /// reopens them. A server pushes nothing to an account while it has a connection open.
     public func closeSessions(for serverURL: URL? = nil) {
+        for (url, task) in pendingSessions where serverURL == nil || url == serverURL {
+            pendingSessions[url] = nil
+            task.cancel()
+        }
         for (url, session) in sharedSessions where serverURL == nil || url == serverURL {
             sharedSessions[url] = nil
             session.connection.close()
@@ -325,6 +346,10 @@ public final class ApronService {
         let token = try keychainStore.loadApronToken(serverURL: serverURL)
         do {
             let session = try await signIn(serverURL: serverURL, token: token, requestedName: metadata.requestedName)
+            if Task.isCancelled {
+                session.connection.close()
+                throw CancellationError()
+            }
             _ = try saveSignIn(session, token: nil, requestedName: metadata.requestedName)
             readStore.addOwnUserId(session.you.userId, serverURL: serverURL)
             if ApronPushService.offersPush(session, isSignedIn: token != nil || session.issuedToken) {

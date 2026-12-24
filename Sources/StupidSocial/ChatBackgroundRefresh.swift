@@ -1,5 +1,6 @@
 import BackgroundTasks
 import StupidSocialCore
+import UIKit
 
 /// Keeps chats current while the app isn't open: iOS wakes it about as often as it allows (no sooner than
 /// `interval`), and it reloads the Chats list and loads changed chats ahead into the store, so they open on their
@@ -39,10 +40,21 @@ enum ChatBackgroundRefresh {
             await chatList.load()
             await chatList.loadAhead()
             AppMetrics.backgroundRefreshed()
+            closeApronConnections()
             task.setTaskCompleted(success: !Task.isCancelled)
         }
         task.expirationHandler = {
             work.cancel()
+            MainActor.assumeIsolated {
+                closeApronConnections()
+            }
         }
+    }
+
+    /// Goes offline again before iOS suspends the app, since Apron servers push nothing to an account that looks
+    /// connected. The user may have opened the app meanwhile, which uses the same connections.
+    private static func closeApronConnections() {
+        guard UIApplication.shared.applicationState == .background else { return }
+        NotificationRouter.shared.apronService?.closeSessions()
     }
 }
