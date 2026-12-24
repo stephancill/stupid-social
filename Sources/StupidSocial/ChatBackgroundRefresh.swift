@@ -43,9 +43,10 @@ enum ChatBackgroundRefresh {
             closeApronConnections()
             task.setTaskCompleted(success: !Task.isCancelled)
         }
-        task.expirationHandler = {
+        // iOS doesn't say which thread it calls this on.
+        task.expirationHandler = { @Sendable in
             work.cancel()
-            MainActor.assumeIsolated {
+            Task { @MainActor in
                 closeApronConnections()
             }
         }
