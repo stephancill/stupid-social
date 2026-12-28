@@ -104,6 +104,10 @@ public final class ApronConnection {
     var joinedRoomsRequest: Task<(rooms: [ApronRoom], users: [ApronUser]), Error>?
     /// Bumped by each `room_update`, so a listing requested before one isn't kept.
     var roomsGeneration = 0
+    /// Rooms looked up one at a time (`listedRoom`), `nil` for those the user can't see, and when recent lookups
+    /// were sent. Dropped with the joined listing, since a `room_update` may rename them.
+    var listedRooms: [String: ApronRoom?] = [:]
+    var roomLookupTimes: [ContinuousClock.Instant] = []
     /// Rooms the user muted, and their per-room wake scopes, as the server last sent them in `status`; each
     /// sign-in sends the ones in effect (§4.5.4).
     public private(set) var mutedRooms: Set<String> = []
@@ -289,6 +293,7 @@ public final class ApronConnection {
         }
         if method == "room_update" {
             joinedRoomsListing = nil
+            listedRooms = [:]
             roomsGeneration += 1
         }
         if method == "status", let status = frame["params"] as? [String: Any] {

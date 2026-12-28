@@ -462,6 +462,33 @@ public extension ApronConnection {
         return result.notJoined?.first { $0.roomId == roomId }.map { ApronRoomListing(room: $0, users: result.users ?? [], isJoined: false) }
     }
 
+    /// A room's record without its members, joined or not, to name it where a message mentions it; `nil` when the
+    /// user can't see it. Each is asked for once, and at most three a minute: servers limit `room_list` (6 a minute
+    /// on the demo), which the joined and thread listings need too.
+    internal func listedRoom(roomId: String) async throws -> ApronRoom? {
+        while listedRooms[roomId] == nil {
+            roomLookupTimes.removeAll { $0.duration(to: .now) >= .seconds(60) }
+            guard roomLookupTimes.count >= 3, let oldest = roomLookupTimes.first else { break }
+            try await Task.sleep(until: oldest.advanced(by: .seconds(60)), clock: .continuous)
+        }
+        if let listed = listedRooms[roomId] {
+            return listed
+        }
+        roomLookupTimes.append(.now)
+        let generation = roomsGeneration
+        var room: ApronRoom?
+        do {
+            let result = try await request("room_list", params: ApronRoomListParams(filter: "all", members: false, roomId: roomId), as: ApronRoomListResult.self)
+            room = ((result.joined ?? []) + (result.notJoined ?? [])).first { $0.roomId == roomId }
+        } catch ApronError.rpc {
+            // Private or missing (§4.2.1).
+        }
+        if roomsGeneration == generation {
+            listedRooms[roomId] = .some(room)
+        }
+        return room
+    }
+
     /// A room's threads, joined or not, most recently active first (§4.2.1).
     func threads(of roomId: String) async throws -> [ApronRoom] {
         let result = try await request("room_list", params: ApronRoomListParams(filter: "all", members: false, parentRoomId: roomId), as: ApronRoomListResult.self)

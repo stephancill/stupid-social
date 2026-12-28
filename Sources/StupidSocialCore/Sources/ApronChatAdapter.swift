@@ -57,6 +57,13 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
     private var memberIds: Set<String>?
     /// The server's joined rooms, by id, which `#room_id`s and links in messages read by name.
     private var knownRooms: [String: ApronRoom] = [:]
+    /// Rooms and threads elsewhere on the server that messages name but the user hasn't joined, by id, and the ones
+    /// the server wouldn't list.
+    private var mentionedRooms: [String: ApronRoom] = [:]
+    private var unlistedRooms: Set<String> = []
+    private var roomLookup: Task<Void, Never>?
+    /// The names places had when the chat was last open, shown until the server lists them again.
+    private var savedPlaceNames: [String: String] = [:]
     /// This room's threads, joined or not, by id: each shows as a card where it was started (§4.2).
     private var threads: [String: ApronRoom] = [:]
     /// The newest `log_id` of this room that history pages and live records brought (§4.3.3). Moves and edits
@@ -66,9 +73,10 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
     /// Whether the chat has been shown (rendered), and the room's threads listed since; chats loaded ahead list none.
     private var hasRendered = false
     private var listedThreadsSession: ObjectIdentifier?
-    /// Messages that links in this chat point at, fetched once each: their card, or `nil` when the message can't be
+    private var isListingThreads = false
+    /// Messages that links in this chat point at, fetched once each: what their card shows, or `nil` when the message can't be
     /// read here (another server without an account, a room you can't see, deleted).
-    private var linkedMessages: [ApronLink: ChatEmbed?] = [:]
+    private var linkedMessages: [ApronLink: LinkedMessage?] = [:]
     private var pendingLinkedMessages: Set<ApronLink> = []
     private var isPrivateRoom = false
     /// This room's record as last listed or updated (§4.2), for its description and whether it can be edited.
@@ -176,6 +184,8 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         let othersRead: Int64?
         /// The newest log position the stored history has caught up to (`checkpoint`).
         var checkpoint: Int64?
+        /// So `#room_id`s of the shown messages read by name before the connection is up.
+        var placeNames: [String: String]?
     }
 
     public func restore(state data: Data) {
@@ -183,6 +193,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         mediaOrigins = state.mediaOrigins
         othersRead = state.othersRead
         checkpoint = state.checkpoint
+        savedPlaceNames = state.placeNames ?? [:]
         if let url = state.emojiCatalogURL {
             loadEmojiCatalog(url)
         }
@@ -194,12 +205,14 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
     public func state() -> Data? {
         guard !isNewDirectChat else { return nil }
         let authors = Set(snapshots.values.map(\.from.userId)).union(reactionEntries.values.flatMap(\.keys))
+        let places = Set(referencedRoomIds())
         return try? JSONEncoder().encode(State(
             users: users.values.filter { authors.contains($0.userId) },
             mediaOrigins: mediaOrigins,
             emojiCatalogURL: emojiCatalogURL,
             othersRead: othersRead,
             checkpoint: checkpoint,
+            placeNames: placeNames.filter { places.contains($0.key) },
         ))
     }
 
@@ -302,6 +315,8 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
     private func setUp(on session: ApronSession) async throws {
         you = session.you
         ownUserIds.insert(session.you.userId)
+        // The user may have been let into some since the last connection.
+        unlistedRooms = []
         mediaOrigins = session.server.ext?.mediaOrigins ?? mediaOrigins
         updateEmojiCatalog(session.connection.server ?? session.server)
         tracksCursors = service.serverTracksCursors(session)
@@ -333,6 +348,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         room.isConnected = true
         updateNotifications()
         loadThreadsIfShown()
+        lookUpMentionedRooms()
         onChange?()
     }
 
@@ -473,12 +489,14 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         }
         observerToken = nil
         session = nil
+        stopLookingUpRooms()
         room.isConnected = false
     }
 
     private func connectionClosed(_ error: Error?) {
         session = nil
         observerToken = nil
+        stopLookingUpRooms()
         room.isConnected = false
         forgetTyping()
         typingUsers = []
@@ -554,6 +572,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
             hasRendered = true
             loadThreadsIfShown()
         }
+        lookUpMentionedRooms()
         let sorted = sortedSnapshots()
         let lowest = sorted.compactMap { $0.messageId.flatMap(Int64.init) }.min()
         let timeline = (sorted.map { (sortKey: $0.messageId.flatMap(Int64.init) ?? $0.sortKey, message: chatMessage($0)) } + threadCards(from: lowest))
@@ -570,7 +589,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
     // MARK: Linked messages
 
     /// Apron links in either form, as message text writes them; trailing punctuation ends the sentence.
-    private static let apronLinkPattern = try! NSRegularExpression(pattern: #"(?:https://link\.apron\.chat/#|apron:\?)[^\s<>"'`]*[^\s<>"'`.,;:!?)\]]"#, options: .caseInsensitive)
+    private nonisolated static let apronLinkPattern = try! NSRegularExpression(pattern: #"(?:https://link\.apron\.chat/#|apron:\?)[^\s<>"'`]*[^\s<>"'`.,;:!?)\]]"#, options: .caseInsensitive)
 
     /// The links to messages in a text, read strictly as places, other than to `message` itself; at most three,
     /// as apron-web shows.
@@ -596,16 +615,28 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         pendingLinkedMessages.formUnion(links)
         Task {
             for link in links {
-                linkedMessages[link] = await .some(linkedMessageCard(link))
+                linkedMessages[link] = await .some(linkedMessage(link))
                 pendingLinkedMessages.remove(link)
             }
             onChange?()
         }
     }
 
-    /// A card for the linked message, as a reply quote shows it: who sent it where, and its text; `nil` when it
-    /// can't be read.
-    private func linkedMessageCard(_ link: ApronLink) async -> ChatEmbed? {
+    /// What a linked message's card shows, as a reply quote does: who sent it where, and its text.
+    private struct LinkedMessage {
+        let sender: String
+        /// The room's name on another server; on this one it's read when shown, as rooms are looked up.
+        let room: String?
+        let text: String
+    }
+
+    private func linkedMessageCard(_ link: ApronLink) -> ChatEmbed? {
+        guard let roomId = link.room, let linked = linkedMessages[link] ?? nil else { return nil }
+        return .message(title: "\(linked.sender) in #\(linked.room ?? roomName(roomId))", text: linked.text, link: link.webURL)
+    }
+
+    /// Fetches the linked message; `nil` when it can't be read.
+    private func linkedMessage(_ link: ApronLink) async -> LinkedMessage? {
         guard let roomId = link.room, let messageId = link.message else { return nil }
         let isHere = link.serverURL == serverURL
         guard isHere || service.servers.contains(where: { $0.serverURL == link.serverURL }),
@@ -616,10 +647,10 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         else { return nil }
         let listing = isHere ? nil : try? await session.connection.joinedRooms()
         let sender = (isHere ? users[message.from.userId] : listing?.users.first { $0.userId == message.from.userId }) ?? message.from
-        let room = isHere ? roomName(roomId) : listing?.rooms.first { $0.roomId == roomId }.map { $0.displayTitle(users: [:], you: session.you.userId) } ?? roomId
+        let room = isHere ? nil : listing?.rooms.first { $0.roomId == roomId }.map { $0.displayTitle(users: [:], you: session.you.userId) } ?? roomId
         let text = (message.body?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return .message(title: "\(sender.displayName) in #\(room)", text: text, link: link.webURL)
+        return LinkedMessage(sender: sender.displayName, room: room, text: text)
     }
 
     /// Fetches reply targets later pages and live messages quote, without holding up the update.
@@ -874,10 +905,85 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         let connection = session.connection
         guard listedThreadsSession != ObjectIdentifier(connection) else { return }
         listedThreadsSession = ObjectIdentifier(connection)
+        isListingThreads = true
         Task { [weak self, roomId] in
-            guard let threads = try? await connection.threads(of: roomId) else { return }
-            self?.updateThreads(threads)
+            let threads = try? await connection.threads(of: roomId)
+            guard let self else { return }
+            isListingThreads = false
+            updateThreads(threads ?? [])
+            lookUpMentionedRooms()
         }
+    }
+
+    // MARK: Mentioned rooms
+
+    /// The rooms a text names on this server, by `#room_id` or by link. A `#` before anything but a log id, as
+    /// servers mint room ids, is more likely a hashtag or an issue number, so it isn't worth asking the server about.
+    nonisolated static func mentionedRoomIds(in text: String, serverURL: URL) -> [String] {
+        let string = text as NSString
+        let range = NSRange(location: 0, length: string.length)
+        var ids: [String] = []
+        if text.contains("#") {
+            ids += roomReferencePattern.matches(in: text, range: range)
+                .map { string.substring(with: $0.range(at: 1)) }
+                .filter { $0.count >= 13 && ApronLink.isMessageId($0) }
+        }
+        ids += apronLinkPattern.matches(in: text, range: range).compactMap { match in
+            guard let url = URL(string: string.substring(with: match.range)),
+                  let link = ApronLink.place(url, contentServer: serverURL), link.serverURL == serverURL, link.user == nil
+            else { return nil }
+            return link.room
+        }
+        return ids
+    }
+
+    /// The rooms the shown messages name, newest message first.
+    private func referencedRoomIds() -> [String] {
+        sortedSnapshots().reversed().flatMap { Self.mentionedRoomIds(in: $0.body?.text ?? "", serverURL: serverURL) }
+    }
+
+    /// The next room to look up: one a shown message names, or the room such a thread is in.
+    private func nextRoomToLookUp() -> String? {
+        for roomId in referencedRoomIds() {
+            for id in [roomId, listedRoom(roomId)?.parentRoomId].compactMap(\.self) where listedRoom(id) == nil && !unlistedRooms.contains(id) {
+                return id
+            }
+        }
+        return nil
+    }
+
+    /// The joined listing and this room's threads don't hold every room messages name: a thread of another room, or
+    /// a room the user hasn't joined, is asked for by its id, one at a time, once the chat is shown.
+    private func lookUpMentionedRooms() {
+        guard hasRendered, !isListingThreads, roomLookup == nil, let session, session.server.has("rooms"), nextRoomToLookUp() != nil else { return }
+        let connection = session.connection
+        roomLookup = Task { [weak self] in
+            while !Task.isCancelled, let id = self?.nextRoomToLookUp() {
+                do {
+                    let room = try await connection.listedRoom(roomId: id)
+                    guard let self, !Task.isCancelled else { return }
+                    if let room {
+                        mentionedRooms[id] = room
+                    } else {
+                        unlistedRooms.insert(id)
+                        savedPlaceNames[id] = nil
+                    }
+                    onChange?()
+                } catch let ApronError.limited(_, retryAfter, _) where retryAfter <= 60 {
+                    try? await Task.sleep(for: .seconds(max(retryAfter, 1)))
+                } catch {
+                    break
+                }
+            }
+            if !Task.isCancelled {
+                self?.roomLookup = nil
+            }
+        }
+    }
+
+    private func stopLookingUpRooms() {
+        roomLookup?.cancel()
+        roomLookup = nil
     }
 
     /// Each thread as a card at the place it was started, its `room_id` when that is a log id (as servers mint
@@ -939,6 +1045,10 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         }
         // New and edited threads reach the parent's members, joined or not (§4.2.3).
         updateThreads((update.joined ?? []) + (update.updated ?? []))
+        for room in update.updated ?? [] where mentionedRooms[room.roomId] != nil {
+            mentionedRooms[room.roomId] = room
+            onChange?()
+        }
         if let listed = update.joined?.first(where: { $0.roomId == roomId }) {
             applyRecord(listed)
             setMembers(of: listed)
@@ -1477,11 +1587,11 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         Self.roomReferencePattern
     }
 
-    private static let roomReferencePattern = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])#([\p{L}\p{N}_](?:[\p{L}\p{N}_.+@:-]*[\p{L}\p{N}_])?)"#)
+    private nonisolated static let roomReferencePattern = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])#([\p{L}\p{N}_](?:[\p{L}\p{N}_.+@:-]*[\p{L}\p{N}_])?)"#)
 
     /// A known room's `#room_id` shows its name and opens it; any other stays as written.
     public func placeLabel(forReference reference: String) -> ChatPlaceLabel? {
-        guard knownRooms[reference] != nil else { return nil }
+        guard listedRoom(reference) != nil || savedPlaceNames[reference] != nil else { return nil }
         return ChatPlaceLabel(text: "#\(roomName(reference))", url: ApronLink(serverURL: serverURL, room: reference).webURL)
     }
 
@@ -1514,12 +1624,27 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
             .map(\.0)
     }
 
+    /// The names `#room_id`s and room links read by, by `room_id`.
+    public var placeNames: [String: String] {
+        let ids = Set(knownRooms.keys).union(threads.keys).union(mentionedRooms.keys).union(savedPlaceNames.keys)
+        return Dictionary(uniqueKeysWithValues: ids.map { ($0, roomName($0)) })
+    }
+
+    /// A room's record as listed on this connection, joined or not.
+    private func listedRoom(_ roomId: String) -> ApronRoom? {
+        knownRooms[roomId] ?? threads[roomId] ?? mentionedRooms[roomId]
+    }
+
     /// A known room's title, a thread's "in #parent"; an unknown one's id, made safe to show.
     private func roomName(_ roomId: String) -> String {
-        guard let room = knownRooms[roomId] else { return ApronLink.displayValue(roomId) }
+        guard let room = listedRoom(roomId) else { return savedPlaceNames[roomId] ?? ApronLink.displayValue(roomId) }
         let title = room.displayTitle(users: users, you: you?.userId ?? "")
-        guard let parent = room.parentRoomId else { return title }
-        return "\(title) in #\(roomName(parent))"
+        guard let parentId = room.parentRoomId else { return title }
+        let name = title == roomId ? "Untitled" : title
+        guard let parent = listedRoom(parentId) else {
+            return unlistedRooms.contains(parentId) ? name : savedPlaceNames[roomId] ?? name
+        }
+        return "\(name) in #\(parent.displayTitle(users: users, you: you?.userId ?? ""))"
     }
 
     // MARK: Display mapping
@@ -1540,7 +1665,7 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
             text: message.body?.text,
             isMarkdown: message.isMarkdown,
             embeds: message.isDeleted ? [] : (message.body?.embeds ?? []).map(chatEmbed)
-                + messageLinks(in: message.body?.text ?? "", of: message).compactMap { linkedMessages[$0] ?? nil },
+                + messageLinks(in: message.body?.text ?? "", of: message).compactMap(linkedMessageCard),
             replyToId: message.replyTo?.messageId,
             isDeleted: message.isDeleted,
             isOwn: !from.isSystem && isOwn(message),
