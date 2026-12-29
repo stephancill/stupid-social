@@ -35,6 +35,7 @@ let package = Package(
                 .product(name: "StupidChatKit", package: "stupid-chatkit"),
                 "StupidSocialPush",
                 "JuiceboxSdk",
+                "TinyASR",
                 .product(name: "StupidMetrics", package: "stupid-metrics-swift"),
             ],
             // TelegramSchema.tl, and TelegramAPI.json when scripts/telegram-api-config.py has written it.
@@ -54,6 +55,11 @@ let package = Package(
         .binaryTarget(
             name: "JuiceboxSdkFfi",
             path: "Vendor/JuiceboxSdk/JuiceboxSdkFfi.xcframework"
+        ),
+        // Voice message transcription (GPL-3.0-or-later). Vendored by scripts/vendor-tinyasr.sh; don't edit it by hand.
+        .binaryTarget(
+            name: "TinyASR",
+            path: "Vendor/TinyASR/TinyASR.xcframework"
         ),
         .target(
             name: "StupidSocialNotificationService",

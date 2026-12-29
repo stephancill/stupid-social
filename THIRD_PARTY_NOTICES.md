@@ -45,3 +45,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ## Discord badge (`Resources/DiscordBadge*.png`)
 
 The Discord mark from [Simple Icons](https://github.com/simple-icons/simple-icons) (`icons/discord.svg`, version 13.21.0), released under CC0 1.0. Discord and its logo are trademarks of Discord Inc.
+
+## tinyasr (`Vendor/TinyASR`, and the speech models the app downloads)
+
+Voice message transcription uses [tinyasr](https://github.com/dkaraush/tinyasr) and its [models](https://huggingface.co/TelegramMessenger/TinyASR), licensed under the GNU General Public License v3.0 or later with an additional permission for app stores: see `Vendor/TinyASR/LICENSE` and `Vendor/TinyASR/LICENSE-EXCEPTION.md`. `scripts/vendor-tinyasr.sh` builds the library from the source at the commit it names, unmodified except for one renamed symbol. Builds of the app that include it are distributed under the GPL's terms; this repository is their source.
+
+tinyasr's models were trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (ESPnet, CC BY 3.0). Its voice activity detection is [Silero VAD](https://github.com/snakers4/silero-vad) (MIT, Copyright (c) 2020-present Silero Team).

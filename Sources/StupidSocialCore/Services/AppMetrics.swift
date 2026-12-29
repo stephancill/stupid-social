@@ -139,6 +139,14 @@ public enum AppMetrics {
         }
     }
 
+    /// A language's model for transcribing voice messages finished downloading, or failed to. Never says which.
+    static func voiceLanguageAdded(error: (any Error)?) {
+        StupidMetrics.track("voice_language_add", properties: ["outcome": error == nil ? "ok" : "error"])
+        if let error {
+            StupidMetrics.error("voice_language_add_failed", error: error)
+        }
+    }
+
     /// The user muted or unmuted a chat from its info.
     public static func chatMuteChanged(network: ChatNetwork, muted: Bool, error: (any Error)?) {
         outcome(muted ? "chat_mute" : "chat_unmute", network: network, error: error)

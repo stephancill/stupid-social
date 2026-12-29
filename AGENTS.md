@@ -54,6 +54,7 @@ Sources/
       FarcasterConnectionView.swift # Farcaster credential setup
       FarcasterExternalClientView.swift # Farcaster external client picker
       DebugConnectionView.swift     # Debug notifications toggle
+      VoiceTranscriptionView.swift  # Settings → Voice Messages: add and remove transcription languages (tinyasr models)
       ApronServersView.swift        # Apron add-server form (Add Account → Apron): the server's sign-in methods; server detail
       WebAuthenticationSession.swift # ASWebAuthenticationSession for OAuth pages: Bluesky, Apron passkey and external sign-in
       ApronSignInChoices.swift      # A server as an invite shows it, and its sign-in methods: Add Account → Apron and links
@@ -103,6 +104,8 @@ Sources/
       ApronRoomNotifications.swift  # Per-room notification levels mapped to mute and push triggers
       TelegramPushService.swift     # Telegram APNs registration (token type 1) after sign-in, at launch, on token change
       TelegramLiveRows.swift        # Reloads Telegram's Chats rows after message updates, so changed chats load ahead
+      TinyASRTranscriber.swift      # Voice messages transcribed with tinyasr: audio decoding, language detection, the C API
+      VoiceLanguageModels.swift     # tinyasr's languages and model files: catalogue, download, checks, what's installed
       WhatsAppLiveFeed.swift        # Foreground WhatsApp connection: login, reconnects, Chats list and open chat updates
     Sources/                        # Network clients + notification sources
       NotificationSource.swift      # Protocol definition
@@ -199,7 +202,7 @@ Sources/
       WhatsAppConnectionViewModel.swift # WhatsApp linking steps: QR codes, pairing code, finishing
 ```
 
-Outside `Sources/`: `NotificationService/` holds the extension's Info.plist and entitlements, `workers/push-relay/` the Apron push relay Worker (`bun run push-relay:test`, `bun run push-relay:deploy`), and `Vendor/JuiceboxSdk/` the vendored Juicebox SDK (Swift wrapper and static-library XCFramework) that X Chat key recovery uses; regenerate it with `scripts/vendor-juicebox.sh`, never edit it by hand. The chat framework is the `StupidChatKit` package, a dependency from its own public repository (`https://github.com/stephancill/stupid-chatkit`, pinned in `Package.resolved`); see § Chat Framework. `cli/` is the `stupid-social` command line for chats on a Mac, its own macOS SwiftPM package (`swift build -c release` in `cli/`) that talks to `ChatControlServer`. `skills/stupid-social/SKILL.md` is the agent skill for using it; keep it in step with the CLI's commands and errors.
+Outside `Sources/`: `NotificationService/` holds the extension's Info.plist and entitlements, `workers/push-relay/` the Apron push relay Worker (`bun run push-relay:test`, `bun run push-relay:deploy`), and `Vendor/JuiceboxSdk/` the vendored Juicebox SDK (Swift wrapper and static-library XCFramework) that X Chat key recovery uses; regenerate it with `scripts/vendor-juicebox.sh`, never edit it by hand. `Vendor/TinyASR/` is tinyasr (GPL-3.0-or-later), the voice message transcriber's static library: regenerate it with `scripts/vendor-tinyasr.sh`. The chat framework is the `StupidChatKit` package, a dependency from its own public repository (`https://github.com/stephancill/stupid-chatkit`, pinned in `Package.resolved`); see § Chat Framework. `cli/` is the `stupid-social` command line for chats on a Mac, its own macOS SwiftPM package (`swift build -c release` in `cli/`) that talks to `ChatControlServer`. `skills/stupid-social/SKILL.md` is the agent skill for using it; keep it in step with the CLI's commands and errors.
 
 - Keep `## Project Structure` in sync when files are added, moved, or renamed.
 

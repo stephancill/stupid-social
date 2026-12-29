@@ -22,6 +22,7 @@ struct StupidSocialApp: App {
         AppMetrics.configure()
         ChatInbox.start(store: chatStore)
         ChatKit.onEvent = AppMetrics.chat
+        ChatKit.voiceTranscriber = TinyASRTranscriber()
         ChatKit.networkIcon = { network, size in AnyView(NetworkBadgeIcon(network: network, size: size)) }
         // Apron links open in the app, never in a browser.
         ChatKit.openAppLink = { url, contentServer in NotificationRouter.shared.open(url, contentServer: contentServer) }

@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var sharesUsageData = AppMetrics.isEnabled
     @State private var showsAdvanced = false
     @State private var notificationSound = NotificationSound.current
+    @ObservedObject private var voiceLanguages = VoiceLanguageStore.shared
 
     var body: some View {
         Form {
@@ -74,6 +75,17 @@ struct SettingsView: View {
                 }
             } header: {
                 Text("Notifications")
+            }
+
+            Section {
+                NavigationLink {
+                    VoiceTranscriptionView()
+                } label: {
+                    LabeledContent("Transcription", value: voiceLanguages.installed.isEmpty ? "None" : voiceLanguages.installed.map(\.name).formatted(.list(type: .and, width: .narrow)))
+                        .lineLimit(1)
+                }
+            } header: {
+                Text("Voice Messages")
             }
 
             if devModeEnabled {
