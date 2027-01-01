@@ -187,6 +187,12 @@ public final class ApronLiveFeed {
             if !changed.isEmpty, session.server.has("rooms") {
                 Task { try? await service.push.updateRoomTitles(session: session, rooms: session.connection.joinedRooms()) }
             }
+        case "user":
+            // A removed account's messages and memberships leave every room's row, such as a DM or a latest
+            // message (§3.3.3).
+            guard let removed = (try? JSONDecoder().decode(ApronUserUpdate.self, from: params))?.removedUserId else { return }
+            service.removedUsers.add(userId: removed, serverURL: session.serverURL)
+            scheduleRebuild(session.serverURL)
         case "activity":
             guard service.serverTracksCursors(session),
                   let activity = try? JSONDecoder().decode(ApronActivity.self, from: params),

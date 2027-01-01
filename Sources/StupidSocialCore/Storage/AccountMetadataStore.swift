@@ -137,6 +137,7 @@ public struct ApronServerMetadata: Codable, Equatable, Identifiable {
     public var requestedName: String?
     public var user: ApronUser?
     public var agent: String?
+    public var apron: Int?
     public var welcome: String?
     public var title: String?
     public var description: String?
@@ -157,11 +158,17 @@ public struct ApronServerMetadata: Codable, Equatable, Identifiable {
         ApronUser.avatarURL(avatar)
     }
 
+    /// The server speaks another protocol version than the app, so some features may not work (§3.1).
+    public var hasOtherProtocolVersion: Bool {
+        apron.map { $0 != ApronServerInfo.clientVersion } ?? false
+    }
+
     public init(serverURL: URL, requestedName: String?, info: ApronSignInInfo?, status: AccountStatusSnapshot) {
         self.serverURL = serverURL
         self.requestedName = requestedName
         user = info?.user
         agent = info?.agent
+        apron = info?.apron
         welcome = info?.welcome
         title = info?.title
         description = info?.description

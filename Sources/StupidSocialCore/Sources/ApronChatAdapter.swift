@@ -543,12 +543,14 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         var entries: [String: [String: (logId: Int64, emojis: [String])]] = [:]
         for record in records {
             if record.relatesTo == nil {
-                if let message = try? record.decode(ApronMessage.self), let id = message.messageId {
+                if let message = try? record.decode(ApronMessage.self), let id = message.messageId,
+                   !isRemoved(userId: message.from.userId, logId: Int64(id) ?? message.sortKey)
+                {
                     shown[id] = message
                 }
             } else if let reactions = try? record.decode(ApronReactionRecord.self) {
                 let logId = reactions.logId.flatMap(Int64.init) ?? 0
-                for set in reactions.reactions {
+                for set in reactions.reactions where !isRemoved(userId: set.from.userId, logId: logId) {
                     // Recorded `from` objects name reactors who aren't listed room members (§3.3.1).
                     reactionAuthors[set.from.userId] = set.from
                     if let existing = entries[reactions.messageId]?[set.from.userId], existing.logId > logId { continue }
@@ -716,8 +718,13 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
             return
         }
         if method == "user" {
+            guard let update = try? JSONDecoder().decode(ApronUserUpdate.self, from: params) else { return }
+            if let removed = update.removedUserId {
+                removeUser(removed)
+                return
+            }
             // `you` carries the user's own setting, not what others see, so only `new` applies here (§4.5.2).
-            if let new = try? JSONDecoder().decode(ApronUserUpdate.self, from: params).new {
+            if let new = update.new {
                 users[new.userId] = users[new.userId]?.merging(new) ?? new
                 if memberIds?.contains(new.userId) == true {
                     publishMembers()
@@ -788,6 +795,33 @@ public final class ApronChatAdapter: ChatAdapter, ChatReadOnlyAccess, ChatEditin
         if let id = message.messageId.flatMap(Int64.init), isOwn(message), let send = markRead(upTo: id) {
             Task { try? await send() }
         }
+    }
+
+    /// The server removed the account and its records (§3.3.3): they go from the store where this chat knows them,
+    /// and every chat hides the rest (`ApronRemovedUserStore`).
+    private func removeUser(_ userId: String) {
+        service.removedUsers.add(userId: userId, serverURL: serverURL)
+        users[userId] = nil
+        reactionAuthors[userId] = nil
+        if memberIds?.remove(userId) != nil {
+            publishMembers()
+        }
+        if typingUsers.contains(where: { $0.userId == userId }) {
+            typingUsers.removeAll { $0.userId == userId }
+            publishTyping()
+        }
+        let messageIds = snapshots.values.filter { $0.from.userId == userId }.compactMap(\.messageId)
+        let reactionIds = reactionEntries.compactMap { messageId, sets in sets[userId] == nil ? nil : "reaction:\(messageId):\(userId)" }
+        do {
+            try history?.delete(ids: messageIds + reactionIds)
+        } catch {
+            onError?(error)
+        }
+        onChange?()
+    }
+
+    private func isRemoved(userId: String, logId: Int64) -> Bool {
+        service.removedUsers.isRemoved(userId: userId, logId: logId, serverURL: serverURL)
     }
 
     private func write(_ records: () throws -> [ChatRecord]) {

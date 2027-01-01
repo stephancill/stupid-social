@@ -1,7 +1,10 @@
 import Foundation
 
-/// Wire types for the Apron Chat Protocol (https://github.com/shazow/apron, PROTOCOL.md v9).
+/// Wire types for the Apron Chat Protocol (https://github.com/shazow/apron, PROTOCOL.md v11).
 public struct ApronServerInfo: Decodable, Equatable, Sendable {
+    /// The protocol version this app implements; a server on another one may not work fully (§3.1).
+    public static let clientVersion = 11
+
     public let apron: Int
     public let auth: [String]
     public let agent: String?
@@ -964,9 +967,56 @@ struct ApronRoomStatusParams: Encodable {
     }
 }
 
-/// A `user` notification: `new` is another user's current object (§3.3.3).
+/// A `user` notification: `new` is another user's current object (§3.3.3). A `new` of `{}` with `old` says the
+/// server removed the account of `old.user_id` and its records.
 struct ApronUserUpdate: Decodable {
     let new: ApronUser?
+    /// The removed account's `user_id`.
+    let removedUserId: String?
+
+    private struct Old: Decodable {
+        let userId: String
+
+        enum CodingKeys: String, CodingKey {
+            case userId = "user_id"
+        }
+    }
+
+    private struct Empty: Decodable {
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: AnyKey.self)
+            guard container.allKeys.isEmpty else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not empty"))
+            }
+        }
+    }
+
+    private struct AnyKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? {
+            nil
+        }
+
+        init(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue _: Int) {
+            nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case new
+        case old
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        new = try? container.decodeIfPresent(ApronUser.self, forKey: .new)
+        let isEmpty = (try? container.decodeIfPresent(Empty.self, forKey: .new)) != nil
+        removedUserId = isEmpty ? try? container.decodeIfPresent(Old.self, forKey: .old)?.userId : nil
+    }
 }
 
 /// A `room_update` frame; only the parts the chat uses (§4.2.3).

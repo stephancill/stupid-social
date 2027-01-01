@@ -122,4 +122,42 @@ final class ApronModelsTests: XCTestCase {
         XCTAssertNil(try update(#"{"left":[{"room_id":"general"}]}"#).changedRoomIds)
         XCTAssertNil(try update(#"{"joined":[{"room_id":"new"}]}"#).changedRoomIds)
     }
+
+    func testUserNotificationWithEmptyNewRemovesOldAccount() throws {
+        func update(_ json: String) throws -> ApronUserUpdate {
+            try JSONDecoder().decode(ApronUserUpdate.self, from: Data(json.utf8))
+        }
+        let removal = try update(#"{"new": {}, "old": {"user_id": "guest_1234"}}"#)
+        XCTAssertEqual(removal.removedUserId, "guest_1234")
+        XCTAssertNil(removal.new)
+        let change = try update(#"{"new": {"user_id": "ada", "name": "Ada"}, "old": {"user_id": "guest_1234"}}"#)
+        XCTAssertNil(change.removedUserId)
+        XCTAssertEqual(change.new?.userId, "ada")
+        XCTAssertNil(try update(#"{"new": {"user_id": "ada"}}"#).removedUserId)
+    }
+
+    @MainActor
+    func testRemovedUserHidesOnlyRecordsLoggedBeforeRemoval() throws {
+        let store = try ApronRemovedUserStore(defaults: XCTUnwrap(UserDefaults(suiteName: "ApronRemovedUserStoreTests-\(UUID().uuidString)")))
+        let server = try XCTUnwrap(URL(string: "wss://apron.example/"))
+        store.add(userId: "guest_1234", serverURL: server, at: Date(timeIntervalSince1970: 1000))
+        XCTAssertTrue(store.isRemoved(userId: "guest_1234", logId: 999_000, serverURL: server))
+        XCTAssertFalse(store.isRemoved(userId: "guest_1234", logId: 1_000_001, serverURL: server))
+        XCTAssertFalse(store.isRemoved(userId: "ada", logId: 1, serverURL: server))
+        XCTAssertFalse(try store.isRemoved(userId: "guest_1234", logId: 1, serverURL: XCTUnwrap(URL(string: "wss://other.example/"))))
+        store.removeServer(server)
+        XCTAssertFalse(store.isRemoved(userId: "guest_1234", logId: 999_000, serverURL: server))
+    }
+
+    func testServerOnAnotherProtocolVersionIsFlagged() {
+        func metadata(_ apron: Int?) -> ApronServerMetadata {
+            ApronServerMetadata(
+                serverURL: URL(string: "wss://apron.example/")!, requestedName: nil,
+                info: ApronSignInInfo(user: nil, agent: nil, apron: apron, welcome: nil), status: .valid,
+            )
+        }
+        XCTAssertFalse(metadata(ApronServerInfo.clientVersion).hasOtherProtocolVersion)
+        XCTAssertTrue(metadata(10).hasOtherProtocolVersion)
+        XCTAssertFalse(metadata(nil).hasOtherProtocolVersion)
+    }
 }

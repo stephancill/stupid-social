@@ -131,6 +131,11 @@ struct ApronServerDetailView: View {
                 if let agent = server.agent {
                     LabeledContent("Software", value: agent)
                 }
+                if server.hasOtherProtocolVersion {
+                    Label("This server runs a different version of Apron than this app, so some features may not work.", systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if let description = server.description, !description.isEmpty {
