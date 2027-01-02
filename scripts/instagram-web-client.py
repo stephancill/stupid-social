@@ -2271,8 +2271,6 @@ def main() -> None:
             client.doc_id("activity"),
             DEFAULT_VARIABLES["activity"],
             friendly_name=OPERATION_NAMES["activity"],
-            root_field_name="xdt_activity_inbox",
-            endpoint="/graphql/query",
         )
     elif args.command == "stories-tray":
         result = client.rest_stories_tray()

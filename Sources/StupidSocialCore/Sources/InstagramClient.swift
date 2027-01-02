@@ -147,8 +147,6 @@ public final class InstagramClient {
             docID: docID,
             variables: ["inbox_request_data": [String: Any](), "pending_request_data": [String: Any]()],
             friendlyName: operation,
-            rootFieldName: "xdt_activity_inbox",
-            endpoint: "/graphql/query",
         )
         let response = try JSONDecoder().decode(InstagramActivityResponse.self, from: data)
         guard let inbox = response.data?.inbox else {
