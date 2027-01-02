@@ -34,6 +34,7 @@ struct ProfileDetailView: View {
     /// The profile's posts, where its network has them; made once the profile's id is known.
     @State private var timeline: ProfileTimelineViewModel?
     @State private var timelineKind: ProfileTimelineKind = .posts
+    @State private var isNearEnd = false
 
     init(actor: NotificationActor, feedService: FeedService, initialProfile: NetworkProfile? = nil, accountId: String? = nil, chat: ChatViewModel? = nil) {
         self.actor = actor
@@ -127,6 +128,7 @@ struct ProfileDetailView: View {
                 ProfileTimelineSection(
                     viewModel: timeline,
                     kind: $timelineKind,
+                    isNearEnd: isNearEnd,
                     network: profile.network,
                     engaging: engaging(for: profile),
                     open: { openedTimelineItem = $0 },
@@ -139,13 +141,15 @@ struct ProfileDetailView: View {
         }
         .listStyle(.insetGrouped)
         // The next page loads as the list nears its end: within a screen of it, and again each time a page grows
-        // the list while it is still that close. Rows' own appear events fire for rows the list prepares off
-        // screen, which loaded a second page on every visit.
+        // the list or finishes loading while it is still that close (a page that only fills the media grid's last
+        // row leaves the height as it was). Rows' own appear events fire for rows the list prepares off screen,
+        // which loaded a second page on every visit.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             let nearEnd = geometry.contentOffset.y + 2 * geometry.containerSize.height > geometry.contentSize.height
             return nearEnd ? geometry.contentSize.height : 0
         } action: { _, nearEndHeight in
-            if nearEndHeight > 0 {
+            isNearEnd = nearEndHeight > 0
+            if isNearEnd {
                 timeline?.loadMore(timelineKind)
             }
         }
@@ -526,6 +530,7 @@ struct ProfileDetailView: View {
 private struct ProfileTimelineSection: View {
     @ObservedObject var viewModel: ProfileTimelineViewModel
     @Binding var kind: ProfileTimelineKind
+    let isNearEnd: Bool
     let network: SocialNetwork
     let engaging: (any PostEngaging)?
     let open: (ProfileTimelineItem) -> Void
@@ -617,6 +622,10 @@ private struct ProfileTimelineSection: View {
         } else if timeline.isLoading || !timeline.hasLoaded || timeline.nextCursor != nil {
             ProgressView()
                 .frame(maxWidth: .infinity)
+                // At the list's end, so it is on screen whenever the end is near.
+                .onChange(of: timeline.isLoading) { _, isLoading in
+                    if !isLoading, isNearEnd { viewModel.loadMore(kind) }
+                }
         } else if !kind.isMedia ? timeline.items.isEmpty : !timeline.items.contains(where: { $0.thumbnailURL != nil }) {
             Text(!kind.isMedia ? "No posts" : "No photos or videos")
                 .foregroundStyle(.secondary)
